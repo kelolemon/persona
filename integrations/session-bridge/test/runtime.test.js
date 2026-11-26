@@ -1,0 +1,61 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { createSessionBridge } from '../lib/runtime.js'
+import { Ledger } from '../lib/ledger.js'
+import { RpcError } from '../../runtime-sdk/index.js'
+import { startFakeNode, until } from '../../runtime-sdk/testing/fake-node.js'
+
+async function temporary(t) { const dir = await mkdtemp(join(tmpdir(), 'session-bridge-')); t.after(() => rm(dir, { recursive: true, force: true })); return dir }
+function provider() {
+  const rows = new Map([['existing', { id: 'existing', title: 'Existing', status: 'done', can_send: true }]])
+  const histories = new Map([['existing', [{ id: 'first', seq: 1, role: 'assistant', kind: 'text', text: 'Earlier answer', ts: new Date(0).toISOString() }]]])
+  return { rows, histories, sends: [], creates: 0, list: async () => [...rows.values()], read: async id => ({ meta: rows.get(id), items: histories.get(id) }),
+    async send(id, params) { this.sends.push({ id, params }) }, async create() { this.creates++; const row = { id: 'new', title: 'New', status: 'done', can_send: true }; rows.set('new', row); histories.set('new', []); return row }, stop() {} }
+}
+test('existing history, original-id continuation and first-message deduplication through runtime.sock', async t => {
+  const stateDir = await temporary(t), node = await startFakeNode(t), api = provider()
+  const bridge = createSessionBridge({ id: 'provider', name: 'Configured provider', type: 'http' }, { stateDir, provider: api, runtimeOptions: { socketPath: node.path, refreshMs: 0 } })
+  t.after(() => bridge.stop()); await bridge.start(); await node.ready
+  await until('session inventory', () => node.last('runtime.sessions'))
+  const items = await node.peer.call('session.items', { session_id: 'provider:existing', limit: 10 })
+  assert.equal(items.items[0].text, 'Earlier answer')
+  const msg = { session_id: 'provider:existing', text: 'Follow up', client_msg_id: 'same-message' }
+  await node.peer.call('session.send', msg); await node.peer.call('session.send', msg)
+  assert.equal(api.sends.length, 1); assert.equal(api.sends[0].id, 'existing')
+  const start = { launcher: 'session-bridge-provider', prompt: 'First message', client_msg_id: 'same-start' }
+  assert.equal((await node.peer.call('session.start', start)).session.session_id, 'provider:new')
+  await node.peer.call('session.start', start)
+  assert.equal(api.creates, 1); assert.equal(api.sends.length, 2)
+  await assert.rejects(node.peer.call('session.send', { session_id: 'other:existing', text: 'Wrong provider' }), /another provider/)
+})
+test('delivery receipts survive a companion restart', async t => {
+  const stateDir = await temporary(t), api = provider(), p = { id: 'provider', name: 'Provider', type: 'http' }
+  let bridge = createSessionBridge(p, { stateDir, provider: api }); await bridge.refresh()
+  const msg = { session_id: 'provider:existing', text: 'one', client_msg_id: 'durable-message' }
+  await bridge.driver.send(msg); await bridge.stop()
+  bridge = createSessionBridge(p, { stateDir, provider: api }); t.after(() => bridge.stop()); await bridge.refresh(); await bridge.driver.send(msg)
+  assert.equal(api.sends.length, 1)
+})
+test('unknown delivery survives restart and blocks an automatic resend', async t => {
+  const dir = await temporary(t), path = join(dir, 'receipts.json'); let calls = 0
+  await assert.rejects(new Ledger(path).run('send', { text: 'one' }, async () => { calls++; throw new RpcError('lost ack', 'delivery_unknown', { delivered: 'unknown' }) }))
+  await assert.rejects(new Ledger(path).run('send', { text: 'one' }, async () => { calls++ }), e => e.data.delivered === 'unknown')
+  assert.equal(calls, 1)
+})
+test('provider read-only state is enforced before sending', async t => {
+  const stateDir = await temporary(t), api = provider(); api.rows.get('existing').can_send = false
+  const bridge = createSessionBridge({ id: 'provider', name: 'Provider', type: 'http' }, { stateDir, provider: api }); t.after(() => bridge.stop())
+  await assert.rejects(bridge.driver.send({ session_id: 'provider:existing', text: 'Follow up' }), e => e.code === 'read_only')
+  assert.equal(api.sends.length, 0)
+})
+test('creation endpoints that already send the first message never send it twice', async t => {
+  const stateDir = await temporary(t), api = provider(), original = api.create
+  api.create = async function (p) { return { ...await original.call(this, p), first_message_sent: true } }
+  const bridge = createSessionBridge({ id: 'provider', name: 'Provider', type: 'http' }, { stateDir, provider: api }); t.after(() => bridge.stop())
+  await bridge.driver.start({ prompt: 'Already submitted', client_msg_id: 'start-once' })
+  await bridge.driver.start({ prompt: 'Already submitted', client_msg_id: 'start-once' })
+  assert.equal(api.creates, 1); assert.equal(api.sends.length, 0)
+})

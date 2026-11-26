@@ -82,7 +82,7 @@ You run a small hub on an always-on machine; your devices talk only to it, and i
 
 ## Docs
 
-[Getting started](docs/operations/getting-started.md) · [Architecture](docs/server/architecture.md) · [Protocol](docs/protocol/protocol.md) · [Docker](docs/operations/docker.md) · [iPhone / iPad / Watch](docs/apple/ios.md) · [Web](docs/web/web.md) · [Android](docs/android/android.md) · [HarmonyOS](docs/harmony/harmony.md) · [Vision Pro](docs/apple/vision.md) · [Desktop](docs/desktop/desktop.md) · [CarPlay voice](docs/apple/carplay.md) · [Engines](docs/integrations/engines.md) · [Agent runtimes](docs/integrations/runtimes.md) · [All docs](CLAUDE.md#docs-index)
+[Getting started](docs/operations/getting-started.md) · [Architecture](docs/server/architecture.md) · [Protocol](docs/protocol/protocol.md) · [Docker](docs/operations/docker.md) · [iPhone / iPad / Watch](docs/apple/ios.md) · [Web](docs/web/web.md) · [Android](docs/android/android.md) · [HarmonyOS](docs/harmony/harmony.md) · [Vision Pro](docs/apple/vision.md) · [Desktop](docs/desktop/desktop.md) · [CarPlay voice](docs/apple/carplay.md) · [Engines](docs/integrations/engines.md) · [Agent runtimes](docs/integrations/runtimes.md) · [Custom chat clients](docs/integrations/session-bridge.md) · [All docs](CLAUDE.md#docs-index)
 
 ## Star History
 

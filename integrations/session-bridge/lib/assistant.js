@@ -36,9 +36,9 @@ export function createAssistantBridge(profile, options = {}) {
   const clock = () => new Date().toISOString()
   const mcp = createAssistantMcp({
     tools: async s => (await inventory(s))[0].tools.map(t => ({ name: t.name, description: t.description, inputSchema: t.inputSchema })),
-    call: async (s, name, args) => {
+    call: async (s, name, args, signal) => {
       if (!sessions.has(s.id) || !s.worker || !s.native) throw new RpcError('assistant worker is not active', 'not_running')
-      return invoke(s, name, args)
+      return invoke(s, name, args, signal)
     },
   })
   const prefix = `sb-${profile.id}-assistant-`

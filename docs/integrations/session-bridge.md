@@ -176,6 +176,11 @@ If the connection ends after submission and before acknowledgement, delivery is 
 automatically. Inspect the original provider conversation before sending a new message. An empty or corrupt receipt
 file must be repaired before writes; silently discarding it would risk duplicate delivery.
 
+Persona's runtime session ID is a stable `sb-<profile>-<hash>` alias. Provider IDs stay separate and reach the original
+service unchanged. This supports provider IDs with punctuation and meets the node's runtime ID rules. Assistant IDs
+use `sb-<profile>-assistant-<uuid>`. Earlier Assistant metadata is migrated while preserving its native conversation
+and delivery receipts.
+
 ## Native Assistant conversations
 
 An app-server profile can enable a dedicated Persona assistant launcher with:
@@ -200,3 +205,8 @@ Persona and resumes the original native conversation. Closing an assistant stops
 
 This feature currently requires the app-server protocol. HTTP session APIs and desktop chat pages are not declared as
 Assistant backends until their original services can provide the corresponding tool, context and permission controls.
+
+TraeX has been verified as an Assistant backend with its native app-server and MCP interface. Aime and DoubaoWork are
+currently Agent conversation providers; their native Persona Assistant adapters are not implemented. Finding a native
+MCP or connector API alone does not establish the Assistant contract: an adapter must also verify conversation-scoped
+tool access, hidden context, permission decisions and lifecycle recovery with the original service and account.

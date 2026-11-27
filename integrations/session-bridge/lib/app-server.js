@@ -7,7 +7,7 @@ import { normalizeSession, threadItems } from './map.js'
 import { RpcError } from '../../runtime-sdk/index.js'
 
 export function appServer(profile, hooks = {}, options = {}) {
-  let rpc, connecting, closed = false
+  let rpc, pendingPeer, connecting, closed = false
   const approvals = new Map()
   const loaded = new Set()
   const fresh = new Set()
@@ -46,6 +46,8 @@ export function appServer(profile, hooks = {}, options = {}) {
     if (connecting) return connecting
     connecting = (async () => {
       const peer = await (options.connect ?? stdio)(profile)
+      if (closed) { peer.close(); throw new RpcError('provider has stopped', 'not_running') }
+      pendingPeer = peer
       hooks.process?.(peer.pid ?? 0)
       peer.on('notification', ({ method, params }) => {
         const id = params?.threadId ?? params?.thread?.id
@@ -88,8 +90,10 @@ export function appServer(profile, hooks = {}, options = {}) {
       peer.on('disconnect', () => { loaded.clear(); turns.clear(); for (const a of approvals.values()) a.abort(); approvals.clear(); hooks.process?.(0); hooks.disconnected?.() })
       try {
         await peer.call('initialize', { clientInfo: { name: 'persona-session-bridge', version: '0.1.0' }, capabilities: { experimentalApi: true } })
+        if (closed) throw new RpcError('provider has stopped', 'not_running')
         peer.notify('initialized'); rpc = peer; return peer
       } catch (err) { peer.close(); throw err }
+      finally { if (pendingPeer === peer) pendingPeer = undefined }
     })().finally(() => { connecting = undefined })
     return connecting
   }
@@ -169,6 +173,6 @@ export function appServer(profile, hooks = {}, options = {}) {
     async rename(id, title) { await (await connect()).call('thread/name/set', { threadId: id, name: title }); hooks.changed?.(id) },
     async modes(id, settings) { await (await connect()).call('thread/settings/update', { threadId: id, ...settings }) },
     async resume(id) { await (await connect()).call('thread/resume', { threadId: id }); loaded.add(id) },
-    stop() { closed = true; for (const a of approvals.values()) a.abort(); rpc?.close() },
+    stop() { closed = true; for (const a of approvals.values()) a.abort(); pendingPeer?.close(); rpc?.close() },
   }
 }

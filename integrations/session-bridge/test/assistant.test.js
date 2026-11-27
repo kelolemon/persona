@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, rm, mkdir, symlink } from 'node:fs/promises'
+import { mkdtemp, readFile, writeFile, rm, mkdir, symlink } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { createAssistantBridge, assistantPolicy } from '../lib/assistant.js'
@@ -42,6 +42,7 @@ test('assistant startup has no prompt and each conversation gets a dedicated env
   const a = await bridge.driver.start({ assistant: true, cwd: join(tmpdir(), 'first-assistant'), env: { PERSONA_SPACE: 'one' } })
   const b = await bridge.driver.start({ assistant: true, cwd: join(tmpdir(), 'second-assistant'), env: { PERSONA_SPACE: 'two' } })
   assert.notEqual(a.session.session_id, b.session.session_id)
+  assert.match(a.session.session_id, /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/)
   assert.equal(workers.length, 2)
   assert.equal(workers[0].profile.env.PERSONA_SPACE, 'one')
   assert.equal(workers[1].profile.env.PERSONA_SPACE, 'two')
@@ -50,6 +51,35 @@ test('assistant startup has no prompt and each conversation gets a dedicated env
   assert.ok(workers[0].profile.args.some(arg => arg.startsWith('mcp_servers.persona.url=')))
   assert.notEqual(workers[0].profile.env.PERSONA_BRIDGE_MCP_TOKEN, workers[1].profile.env.PERSONA_BRIDGE_MCP_TOKEN)
   await assert.rejects(bridge.driver.start({ cwd: '/ordinary' }), /assistant start/)
+})
+test('a replaced worker cannot clear its successor or route tools through it', async t => {
+  const { bridge, workers } = await fixture(t)
+  const { session } = await bridge.driver.start({ assistant: true, cwd: '/assistant' })
+  const s = bridge.sessions.get(session.session_id), old = workers[0]
+  await bridge.driver.close({ session_id: s.id })
+  await bridge.driver.send({ session_id: s.id, assistant: true, text: 'new turn' })
+  const current = s.worker, pid = s.pid
+  old.hooks.process(0); old.hooks.streamEnd(s.native); old.hooks.disconnected()
+  assert.equal(s.worker, current); assert.equal(s.pid, pid); assert.equal(s.busy, true)
+  await assert.rejects(async () => old.hooks.tool({ threadId: s.native, namespace: 'persona', tool: 'read_status', arguments: { value: 'old' } }), /replaced/)
+  assert.equal(old.hooks.mcpApproval({ threadId: s.native, serverName: 'persona', _meta: { tool_name: 'read_status' } }), false)
+})
+test('legacy assistant metadata migrates without changing native history or delivery receipts', async t => {
+  const { bridge, directory } = await fixture(t)
+  const { session } = await bridge.driver.start({ assistant: true, cwd: '/assistant' })
+  const s = bridge.sessions.get(session.session_id), native = s.native
+  const legacy = s.id.replace('sb-local-assistant-', 'local:assistant-')
+  s.receiptId = legacy
+  const message = { session_id: s.id, assistant: true, text: 'delivered once', client_msg_id: 'legacy-send' }
+  await bridge.driver.send(message); await bridge.stop()
+  const path = join(directory, 'local-assistant-sessions.json'), data = JSON.parse(await readFile(path, 'utf8'))
+  data[0].id = legacy; await writeFile(path, JSON.stringify(data))
+  bridge.sessions.clear(); await bridge.start()
+  const restored = (await bridge.driver.listSessions())[0]
+  assert.equal(restored.session_id, session.session_id)
+  assert.equal(bridge.sessions.get(restored.session_id).native, native)
+  await bridge.driver.send(message)
+  assert.equal((await bridge.driver.items({ session_id: restored.session_id, limit: 10 })).items.length, 1)
 })
 test('user text and hidden context are separate and retransmission does not duplicate a turn', async t => {
   const { bridge, workers } = await fixture(t)

@@ -26,10 +26,25 @@ test('existing history, original-id continuation and first-message deduplication
   await node.peer.call('session.send', msg); await node.peer.call('session.send', msg)
   assert.equal(api.sends.length, 1); assert.equal(api.sends[0].id, 'existing')
   const start = { launcher: 'session-bridge-provider', prompt: 'First message', client_msg_id: 'same-start' }
-  assert.equal((await node.peer.call('session.start', start)).session.session_id, 'provider:new')
+  const created = (await node.peer.call('session.start', start)).session.session_id
+  assert.match(created, /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/)
+  assert.equal((await node.peer.call('session.items', { session_id: created, limit: 10 })).items.length, 0)
   await node.peer.call('session.start', start)
   assert.equal(api.creates, 1); assert.equal(api.sends.length, 2)
   await assert.rejects(node.peer.call('session.send', { session_id: 'other:existing', text: 'Wrong provider' }), /another provider/)
+})
+test('provider IDs with punctuation remain stable, isolated and accepted by node session validation', async t => {
+  const stateDir = await temporary(t), api = provider(), id = 'chat/with:punctuation/中文?tab=one'
+  api.rows.set(id, { id, status: 'done', can_send: true }); api.histories.set(id, [])
+  const profile = { id: 'p'.repeat(64), name: 'Provider', type: 'http' }
+  let bridge = createSessionBridge(profile, { stateDir, provider: api }); await bridge.refresh()
+  const key = (await bridge.driver.listSessions())[1].session_id
+  assert.match(key, /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/)
+  await bridge.driver.send({ session_id: key, text: 'one' }); assert.equal(api.sends.at(-1).id, id)
+  await bridge.stop()
+  bridge = createSessionBridge(profile, { stateDir, provider: api }); t.after(() => bridge.stop()); await bridge.refresh()
+  assert.ok((await bridge.driver.listSessions()).some(s => s.session_id === key))
+  await bridge.driver.send({ session_id: key, text: 'two' }); assert.equal(api.sends.at(-1).id, id)
 })
 test('delivery receipts survive a companion restart', async t => {
   const stateDir = await temporary(t), api = provider(), p = { id: 'provider', name: 'Provider', type: 'http' }

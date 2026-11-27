@@ -3,18 +3,20 @@ import { createRuntime, light, page, RpcError } from '../../runtime-sdk/index.js
 import { appServer } from './app-server.js'
 import { httpSessions } from './http.js'
 import { browserSessions } from './browser.js'
-import { fingerprint } from './map.js'
+import { fingerprint, bridgeSessionId } from './map.js'
 import { Ledger } from './ledger.js'
 
 export function createSessionBridge(profile, options = {}) {
   const runtimeId = `session-bridge-${profile.id}`, sessions = new Map(), refreshing = new Map(), deltas = new Map()
   const ledger = new Ledger(join(options.stateDir, `${profile.id}-delivery.json`))
   const nativeId = key => {
+    for (const id of sessions.keys()) if (keyOf(id) === key) return id
+    // Accept old direct bridge callers; only valid IDs are published to the node.
     const prefix = `${profile.id}:`
     if (!key?.startsWith(prefix)) throw new RpcError('conversation belongs to another provider', 'not_found')
     return key.slice(prefix.length)
   }
-  const keyOf = id => `${profile.id}:${id}`
+  const keyOf = id => bridgeSessionId(profile.id, id)
   let rt, stopped = false, polling = false, timer, lastList = 0
   const hooks = {
     changed: id => { if (id && rt.watching(keyOf(id))) void sync(id).catch(report); rt.sessionsChanged(0) },

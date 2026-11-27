@@ -11,6 +11,17 @@ function fake(respond) {
   return peer
 }
 const thread = { id: 'original', name: 'Existing conversation', updatedAt: 10, status: { type: 'idle' }, turns: [] }
+test('closing during startup closes the pending provider and cannot create a conversation afterwards', async () => {
+  let release, started
+  const initialized = new Promise(resolve => { started = resolve })
+  const peer = fake(m => m === 'initialize' ? new Promise(resolve => { release = resolve; started() }) : { thread })
+  const api = appServer({ id: 'provider', args: [] }, {}, { connect: async () => peer })
+  const creating = api.create({ cwd: '/assistant' })
+  await initialized; api.stop(); assert.equal(peer.closed, true)
+  release({})
+  await assert.rejects(creating, /stopped/)
+  assert.equal(peer.calls.some(c => c.method === 'thread/start'), false)
+})
 function setup(respond, hooks = {}) {
   const peer = fake(respond), api = appServer({ id: 'provider', command: 'configured-cli', args: [], paged_history: false }, hooks, { connect: async () => peer })
   return { peer, api }

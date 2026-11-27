@@ -13,6 +13,9 @@ export function text(value) {
   return ''
 }
 export const fingerprint = value => createHash('sha256').update(JSON.stringify(value)).digest('hex').slice(0, 20)
+// Node accepts only letters, digits, dots, underscores and dashes in runtime session IDs.
+// Keep arbitrary provider IDs separate from the stable identity exposed to Persona.
+export const bridgeSessionId = (profile, id) => `sb-${profile}-${createHash('sha256').update(String(id)).digest('hex').slice(0, 32)}`
 export function normalizeSession(s, mapping = {}) {
   const read = (key, fallback) => at(s, mapping[key] ?? fallback)
   const id = read('id', 'id')

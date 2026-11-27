@@ -39,7 +39,9 @@ export function createAssistantBridge(profile, options = {}) {
       return invoke(s, name, args)
     },
   })
-  function get(id) { const s = sessions.get(id); if (!s) throw new RpcError('assistant conversation was not found', 'not_found'); return s }
+  const prefix = `sb-${profile.id}-assistant-`
+  const migratedId = id => id?.startsWith(`${profile.id}:assistant-`) ? prefix + id.slice(`${profile.id}:assistant-`.length) : id
+  function get(id) { const s = sessions.get(migratedId(id)); if (!s) throw new RpcError('assistant conversation was not found', 'not_found'); return s }
   function row(s) {
     return { session_id: s.id, title: s.title || name, cwd: s.cwd, model: s.model || undefined,
       status: s.failed ? 'offline' : s.busy ? 'working' : s.native ? 'done' : 'idle', updated_at: s.updated, started_at: s.created,
@@ -47,7 +49,7 @@ export function createAssistantBridge(profile, options = {}) {
       space_id: s.cwd, space_name: name, started_by_persona: true }
   }
   function save() {
-    const data = [...sessions.values()].map(s => ({ id: s.id, native: s.native, cwd: s.cwd, mode: s.mode, memoryDir: s.memoryDir, model: s.model, title: s.title, created: s.created, updated: s.updated, failed: s.failed }))
+    const data = [...sessions.values()].map(s => ({ id: s.id, receiptId: s.receiptId, native: s.native, cwd: s.cwd, mode: s.mode, memoryDir: s.memoryDir, model: s.model, title: s.title, created: s.created, updated: s.updated, failed: s.failed }))
     const job = saving.then(async () => {
       await mkdir(dirname(metadataPath), { recursive: true, mode: 0o700 })
       const temp = `${metadataPath}.${process.pid}.tmp`
@@ -115,18 +117,20 @@ export function createAssistantBridge(profile, options = {}) {
     // Persona owns confirmation and command gates; native MCP approval must not reject these routed calls.
     local.args = ['-c', `mcp_servers.persona.url=${JSON.stringify(route.url)}`, '-c', 'mcp_servers.persona.bearer_token_env_var="PERSONA_BRIDGE_MCP_TOKEN"', '-c', 'mcp_servers.persona.default_tools_approval_mode="auto"', ...profile.args]
     s.route = route
+    let provider
+    const owns = () => provider && s.worker === provider
     const hooks = {
-      process: pid => { s.pid = pid; rt.assistantPid(s.id, pid) },
-      delta: (id, item, delta) => { if (id === s.native) { s.stream += delta; rt.stream(s.id, s.stream) } },
-      streamEnd: id => { if (id === s.native) { s.busy = false; s.stream = ''; rt.streamEnd(s.id); void sync(s).catch(() => {}); rt.sessionsChanged(0) } },
-      completed: (id, turn) => { if (id === s.native && turn.status === 'failed') { s.failed = true; s.items.push({ id: `${turn.id}:error`, seq: (s.items.at(-1)?.seq ?? 0) + 1, role: 'system', kind: 'notice', text: turn.error?.message || 'Assistant execution failed', ts: clock() }); rt.sessionsChanged(0) } },
-      changed: id => { if (id === s.native) void sync(s).catch(() => {}) },
-      ask: (card, signal) => rt.ask({ ...card, session_id: s.id }, { signal }),
-      mcpApproval: p => p.threadId === s.native && p.serverName === 'persona' && (s.toolNames.has(p._meta?.tool_name) || ['memory_read', 'memory_write'].includes(p._meta?.tool_name)),
-      tool: (params, signal) => tool(s, params, signal),
-      disconnected: () => { rt.assistantPid(s.id, 0); route.release(); s.worker = null; s.failed = s.busy; s.busy = false; rt.sessionsChanged(0) },
+      process: pid => { if (owns()) { s.pid = pid; rt.assistantPid(s.id, pid) } },
+      delta: (id, item, delta) => { if (owns() && id === s.native) { s.stream += delta; rt.stream(s.id, s.stream) } },
+      streamEnd: id => { if (owns() && id === s.native) { s.busy = false; s.stream = ''; rt.streamEnd(s.id); void sync(s).catch(() => {}); rt.sessionsChanged(0) } },
+      completed: (id, turn) => { if (owns() && id === s.native && turn.status === 'failed') { s.failed = true; s.items.push({ id: `${turn.id}:error`, seq: (s.items.at(-1)?.seq ?? 0) + 1, role: 'system', kind: 'notice', text: turn.error?.message || 'Assistant execution failed', ts: clock() }); rt.sessionsChanged(0) } },
+      changed: id => { if (owns() && id === s.native) void sync(s).catch(() => {}) },
+      ask: (card, signal) => { if (!owns()) throw new RpcError('assistant worker was replaced', 'not_running'); return rt.ask({ ...card, session_id: s.id }, { signal }) },
+      mcpApproval: p => owns() && p.threadId === s.native && p.serverName === 'persona' && (s.toolNames.has(p._meta?.tool_name) || ['memory_read', 'memory_write'].includes(p._meta?.tool_name)),
+      tool: (params, signal) => { if (!owns()) throw new RpcError('assistant worker was replaced', 'not_running'); return tool(s, params, signal) },
+      disconnected: () => { route.release(); if (!owns()) return; rt.assistantPid(s.id, 0); s.pid = 0; s.worker = null; s.failed = s.busy; s.busy = false; rt.sessionsChanged(0) },
     }
-    const provider = (options.providerFactory ?? appServer)(local, hooks, options.connectProvider ? { connect: options.connectProvider } : {})
+    provider = (options.providerFactory ?? appServer)(local, hooks, options.connectProvider ? { connect: options.connectProvider } : {})
     s.worker = provider
     try { if (s.native) { await inventory(s); await provider.resume(s.native) } }
     catch (e) { provider.stop(); s.worker = null; throw e }
@@ -168,7 +172,7 @@ export function createAssistantBridge(profile, options = {}) {
       catch (e) { s.busy = false; s.failed = true; rt.sessionsChanged(0); throw e }
       await save(); return {}
     }
-    const job = s.chain.then(() => params.client_msg_id ? ledger.run(`send:${s.id}:${params.client_msg_id}`, { text: params.text, images: params.images }, operation) : operation())
+    const job = s.chain.then(() => params.client_msg_id ? ledger.run(`send:${s.receiptId || s.id}:${params.client_msg_id}`, { text: params.text, images: params.images }, operation) : operation())
     s.chain = job.catch(() => {}); return job
   }
   const driver = {
@@ -176,7 +180,7 @@ export function createAssistantBridge(profile, options = {}) {
     async start(params) {
       if (params.assistant !== true || !isAbsolute(params.cwd ?? '')) throw new RpcError('assistant start requires its Persona directory', 'invalid_input')
       const mode = params.permission_mode || 'default'; assistantPolicy(mode)
-      const s = state({ id: `${profile.id}:assistant-${randomUUID()}`, native: null, cwd: resolve(params.cwd), mode,
+      const s = state({ id: `${prefix}${randomUUID()}`, native: null, cwd: resolve(params.cwd), mode,
         model: params.model || setting.model || '', created: clock(), updated: clock(), title: name, memoryDir: '' })
       s.env = params.env ? { ...params.env } : null; sessions.set(s.id, s); await save(); await rt.pushNow()
       try {
@@ -200,7 +204,15 @@ export function createAssistantBridge(profile, options = {}) {
   return { runtime: rt, driver, sessions, mcpStats: mcp.stats,
     async start() {
       stopped = false; await ledger.load()
-      try { const records = JSON.parse(await readFile(metadataPath, 'utf8')); for (const record of records) if (record.id?.startsWith(`${profile.id}:assistant-`) && isAbsolute(record.cwd ?? '')) sessions.set(record.id, state(record)) } catch (e) { if (e.code !== 'ENOENT') throw e }
+      try {
+        const records = JSON.parse(await readFile(metadataPath, 'utf8'))
+        for (const record of records) {
+          const id = migratedId(record.id)
+          if (id?.startsWith(prefix) && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(id) && isAbsolute(record.cwd ?? ''))
+            sessions.set(id, state({ ...record, id, receiptId: record.receiptId || record.id }))
+        }
+        await save()
+      } catch (e) { if (e.code !== 'ENOENT') throw e }
       await rt.start(); timer = setInterval(() => { if (!stopped) for (const s of sessions.values()) if (s.worker && (s.busy || rt.watching(s.id))) void sync(s).catch(() => {}) }, 1000); timer.unref?.()
     },
     async stop() { stopped = true; clearInterval(timer); for (const s of sessions.values()) { rt.assistantPid(s.id, 0); s.worker?.stop() } mcp.stop(); historyReader.stop(); rt.stop(); await saving },

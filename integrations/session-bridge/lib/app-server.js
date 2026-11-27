@@ -5,6 +5,7 @@ import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { normalizeSession, threadItems } from './map.js'
 import { RpcError } from '../../runtime-sdk/index.js'
+import { nativeModelCatalog } from './models.js'
 
 export function appServer(profile, hooks = {}, options = {}) {
   let rpc, pendingPeer, connecting, closed = false
@@ -121,6 +122,7 @@ export function appServer(profile, hooks = {}, options = {}) {
     if (active) turns.set(id, active.id); else turns.delete(id)
     const meta = row(thread)
     if (active) meta.status = 'working'
+    else if (thread.turns?.at(-1)?.status === 'failed') meta.status = 'offline'
     return { meta, items: threadItems(thread) }
   }
   function input(params) {
@@ -135,6 +137,14 @@ export function appServer(profile, hooks = {}, options = {}) {
   }
   return {
     async list() { return (await pages('thread/list', { limit: 100, archived: false })).filter(t => !t.ephemeral).map(row) },
+    async models({ refresh = false, model } = {}) {
+      const entries = await pages('model/list', { limit: 100, ...(refresh ? { forceRefresh: true } : {}) })
+      let selected = model || profile.turn?.model || profile.start?.model
+      let effort = profile.turn?.effort || profile.start?.effort
+      try { const config = (await (await connect()).call('config/read', { includeLayers: false })).config; selected ||= config?.model; effort ||= config?.model_reasoning_effort }
+      catch (error) { if (error.data?.provider_code !== -32601) throw error }
+      return nativeModelCatalog(entries, selected, effort)
+    },
     read,
     async send(id, params) {
       const peer = await connect()

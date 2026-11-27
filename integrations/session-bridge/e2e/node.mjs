@@ -21,12 +21,13 @@ const ordinary = createSessionBridge({ id: 'ordinary', name: 'Synthetic native s
 let suppliedContext = ''
 const assistants = createAssistantBridge({ id: 'native-client', name: 'Synthetic app server', type: 'app-server', assistant: true, command: 'unused', args: [] }, {
   stateDir, runtimeOptions: { socketPath: node.runtimeSocket },
-  readerFactory: () => ({ read: async id => ({ meta: records.get(id), items: records.get(id).items }), stop() {} }),
+  readerFactory: () => ({ read: async id => ({ meta: records.get(id), items: records.get(id).items }), models: async () => [{ id: 'native-picked', name: 'Native model', resolved: 'UPSTREAM_MODEL', default: true }], stop() {} }),
   providerFactory: (profile, hooks) => ({
-    async create(p) { const meta = { id: `native-${randomUUID()}`, cwd: p.cwd, items: [] }; records.set(meta.id, meta); return meta },
+    async create(p) { assert.equal(p.model, 'UPSTREAM_MODEL'); const meta = { id: `native-${randomUUID()}`, cwd: p.cwd, model: p.model, items: [] }; records.set(meta.id, meta); return meta },
     async read(id) { return { meta: records.get(id), items: records.get(id).items } },
     async resume() {}, async modes() {}, async interrupt() { return { settled: true } }, stop() {},
     async send(id, p) {
+      assert.equal(p.native_options.model, 'UPSTREAM_MODEL')
       suppliedContext = p.native_options?.additionalContext?.persona?.value || ''
       const record = records.get(id)
       record.items.push({ id: randomUUID(), seq: record.items.length + 1, role: 'user', kind: 'text', text: p.text })
@@ -47,15 +48,18 @@ node.callTool = () => ({ content: [{ type: 'text', text: 'NODE_SCOPED_TOOL_READY
 try {
   await ordinary.start(); await assistants.start()
   await until('both launchers registered', async () => (await node.call('launchers.list')).launchers?.some(l => l.name === 'session-bridge-native-client-assistant' && l.assistant), 20_000)
+  const catalog = await node.call('launchers.models', { name: 'session-bridge-native-client-assistant', purpose: 'assistant' })
+  assert.equal(catalog.models[0].id, 'native-picked')
   const created = await node.call('session.start', { launcher: 'session-bridge-ordinary', cwd: '/work', prompt: 'Original user text' })
   const id = created.session.session_id
   assert.ok((await node.call('sessions.list')).sessions.some(s => s.session_id === id))
   assert.equal((await node.call('session.items', { session_id: id, limit: 10 })).items[0].text, 'Original user text')
-  const { session_id: assistantId } = await node.call('assistant.send', { launcher: 'session-bridge-native-client-assistant', cwd: join(node.home, '.persona', 'assistant'), text: 'Hello assistant', permission_mode: 'plan' })
+  const { session_id: assistantId } = await node.call('assistant.send', { launcher: 'session-bridge-native-client-assistant', cwd: join(node.home, '.persona', 'assistant'), text: 'Hello assistant', model: 'native-picked', permission_mode: 'plan' })
   const row = (await node.call('sessions.list')).sessions.find(s => s.session_id === assistantId)
   assert.equal(row.agent, 'session-bridge-native-client-assistant')
   assert.equal(row.cwd, join(node.home, '.persona', 'assistant'))
   assert.equal(row.permission_mode, 'plan')
+  assert.ok(['native-picked', 'UPSTREAM_MODEL'].includes(row.model))
   assert.ok(suppliedContext.includes('NODE_CONTEXT_PROBE'))
   assert.equal(node.toolCalls[0].session_id, assistantId)
   assert.equal(node.toolCalls[0].assistant, true)

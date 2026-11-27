@@ -43,7 +43,8 @@ export function messageItems(messages, mapping = {}) {
 }
 export function threadItems(thread) {
   let seq = 0
-  return (thread.turns ?? []).flatMap(turn => (turn.items ?? []).flatMap(item => {
+  return (thread.turns ?? []).flatMap(turn => {
+    const items = (turn.items ?? []).flatMap(item => {
     const base = { id: String(item.id), seq: ++seq, ts: time(turn.createdAt ?? item.createdAt ?? thread.createdAt) }
     if (item.type === 'userMessage') return [{ ...base, role: 'user', kind: 'text', text: text(item.content) }]
     if (item.type === 'agentMessage') return [{ ...base, role: 'assistant', kind: 'text', text: item.text ?? '', phase: item.phase }]
@@ -59,5 +60,8 @@ export function threadItems(thread) {
     if (item.type === 'fileChange') return [{ ...base, role: 'assistant', kind: 'tool_use', tool_use_id: item.id, tool_name: 'Edit', tool_input: { changes: item.changes } }]
     if (item.type === 'webSearch') return [{ ...base, role: 'assistant', kind: 'tool_use', tool_use_id: item.id, tool_name: 'WebSearch', tool_input: { query: item.query } }]
     return [{ ...base, role: 'system', kind: 'notice', text: item.type ?? 'Provider event' }]
-  }))
+    })
+    if (turn.status === 'failed') items.push({ id: `${turn.id}:error`, seq: ++seq, ts: time(turn.createdAt ?? thread.createdAt), role: 'system', kind: 'notice', text: turn.error?.message || 'Assistant turn failed' })
+    return items
+  })
 }

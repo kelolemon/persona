@@ -6,6 +6,7 @@ import { appServer } from './app-server.js'
 import { fingerprint } from './map.js'
 import { Ledger } from './ledger.js'
 import { createAssistantMcp } from './mcp.js'
+import { sameModel, nativeModel } from './models.js'
 
 const MODES = new Set(['default', 'acceptEdits', 'auto', 'plan', 'bypassPermissions'])
 export function assistantPolicy(mode = 'default', memoryDir = '') {
@@ -31,6 +32,7 @@ export function createAssistantBridge(profile, options = {}) {
   let rt, stopped = false, timer, saving = Promise.resolve()
   const name = setting.name || `${profile.name} Assistant`
   const launcher = { name: runtimeId, display_name: name, agent: runtimeId, model: setting.model || '', assistant_for: setting.assistant_for || `session-bridge-${profile.id}` }
+  let catalog = []
   const clock = () => new Date().toISOString()
   const mcp = createAssistantMcp({
     tools: async s => (await inventory(s))[0].tools.map(t => ({ name: t.name, description: t.description, inputSchema: t.inputSchema })),
@@ -45,11 +47,11 @@ export function createAssistantBridge(profile, options = {}) {
   function row(s) {
     return { session_id: s.id, title: s.title || name, cwd: s.cwd, model: s.model || undefined,
       status: s.failed ? 'offline' : s.busy ? 'working' : s.native ? 'done' : 'idle', updated_at: s.updated, started_at: s.created,
-      permission_mode: s.mode, rev: Number.parseInt(fingerprint(s.items).slice(0, 12), 16), last_text: s.items.findLast(i => i.role === 'assistant' && i.kind === 'text')?.text ?? '',
+      permission_mode: s.mode, effort: s.effort || undefined, rev: Number.parseInt(fingerprint(s.items).slice(0, 12), 16), last_text: s.items.findLast(i => i.role === 'assistant' && i.kind === 'text')?.text ?? '',
       space_id: s.cwd, space_name: name, started_by_persona: true }
   }
   function save() {
-    const data = [...sessions.values()].map(s => ({ id: s.id, receiptId: s.receiptId, native: s.native, cwd: s.cwd, mode: s.mode, memoryDir: s.memoryDir, model: s.model, title: s.title, created: s.created, updated: s.updated, failed: s.failed }))
+    const data = [...sessions.values()].map(s => ({ id: s.id, receiptId: s.receiptId, native: s.native, cwd: s.cwd, mode: s.mode, memoryDir: s.memoryDir, model: s.model, effort: s.effort, title: s.title, created: s.created, updated: s.updated, failed: s.failed }))
     const job = saving.then(async () => {
       await mkdir(dirname(metadataPath), { recursive: true, mode: 0o700 })
       const temp = `${metadataPath}.${process.pid}.tmp`
@@ -151,6 +153,8 @@ export function createAssistantBridge(profile, options = {}) {
     const offset = appendOnly ? s.items.length : 0
     if (changed && !appendOnly) s.history = `${runtimeId}:${fingerprint(result.items)}`
     s.items = result.items; s.title = result.meta.title || s.title; s.updated = result.meta.updated_at || s.updated
+    if (result.meta.model) s.model = result.meta.model
+    if (!s.busy) s.failed = result.meta.status === 'offline'
     if (changed) rt.append(s.id, { items: s.items.slice(offset).map(light), fromSeq: from, toSeq: s.items.at(-1)?.seq ?? 0, history: s.history })
     return s
   }
@@ -160,16 +164,20 @@ export function createAssistantBridge(profile, options = {}) {
     const mode = params.mode || s.mode
     assistantPolicy(mode, params.memory_dir || s.memoryDir)
     if (s.busy && mode !== s.mode) throw new RpcError('finish the current turn before changing permissions', 'busy')
+    if (s.busy && params.model && !sameModel(catalog, params.model, s.model)) throw new RpcError('finish the current turn before changing models', 'busy')
     if (params.env) s.env = { ...params.env }
     s.mode = mode; s.memoryDir = params.memory_dir || s.memoryDir
     const operation = async () => {
       const provider = await worker(s)
       if (s.pid) rt.assistantPid(s.id, s.pid)
-      const native_options = { ...assistantPolicy(s.mode, s.memoryDir), ...(params.model ? { model: params.model } : {}), ...(params.effort ? { effort: params.effort } : {}) }
+      const selectedModel = params.model ? nativeModel(catalog, params.model) : ''
+      const native_options = { ...assistantPolicy(s.mode, s.memoryDir), ...(selectedModel ? { model: selectedModel } : {}), ...(params.effort ? { effort: params.effort } : {}) }
       if (params.context) native_options.additionalContext = { persona: { kind: 'application', value: params.context } }
       s.failed = false; s.busy = true; s.stream = ''; s.updated = clock(); rt.sessionsChanged(0)
       try { await provider.send(s.native, { text: params.text, images: params.images, client_msg_id: params.client_msg_id, native_options }) }
       catch (e) { s.busy = false; s.failed = true; rt.sessionsChanged(0); throw e }
+      if (selectedModel) s.model = selectedModel
+      if (params.effort) s.effort = params.effort
       await save(); return {}
     }
     const job = s.chain.then(() => params.client_msg_id ? ledger.run(`send:${s.receiptId || s.id}:${params.client_msg_id}`, { text: params.text, images: params.images }, operation) : operation())
@@ -177,16 +185,24 @@ export function createAssistantBridge(profile, options = {}) {
   }
   const driver = {
     async listSessions() { return [...sessions.values()].map(row) },
+    ...(typeof historyReader.models === 'function' ? { async models(params = {}) {
+      if (params.launcher && params.launcher !== runtimeId) throw new RpcError('launcher belongs to another provider', 'launcher_missing')
+      catalog = await historyReader.models({ refresh: params.refresh === true, model: setting.model || undefined })
+      launcher.models = catalog; launcher.model = catalog.find(m => m.default)?.id || setting.model || ''
+      rt.launchersChanged([launcher])
+      return { agent: runtimeId, models: catalog }
+    } } : {}),
     async start(params) {
       if (params.assistant !== true || !isAbsolute(params.cwd ?? '')) throw new RpcError('assistant start requires its Persona directory', 'invalid_input')
       const mode = params.permission_mode || 'default'; assistantPolicy(mode)
       const s = state({ id: `${prefix}${randomUUID()}`, native: null, cwd: resolve(params.cwd), mode,
-        model: params.model || setting.model || '', created: clock(), updated: clock(), title: name, memoryDir: '' })
+        model: params.model || setting.model || launcher.model || '', effort: params.effort || '', created: clock(), updated: clock(), title: name, memoryDir: '' })
       s.env = params.env ? { ...params.env } : null; sessions.set(s.id, s); await save(); await rt.pushNow()
       try {
         await inventory(s); const provider = await worker(s)
-        const meta = await provider.create({ cwd: s.cwd, model: s.model || undefined })
-        s.native = meta.id; s.model = meta.model || s.model; s.updated = clock(); await save(); rt.sessionsChanged(0)
+        const selectedModel = nativeModel(catalog, s.model)
+        const meta = await provider.create({ cwd: s.cwd, model: selectedModel || undefined })
+        s.native = meta.id; s.model = meta.model || selectedModel; s.updated = clock(); await save(); rt.sessionsChanged(0)
         return { session: row(s) }
       } catch (e) { s.failed = true; s.worker?.stop(); s.worker = null; await save(); rt.sessionsChanged(0); throw e }
     },
@@ -196,11 +212,21 @@ export function createAssistantBridge(profile, options = {}) {
     async cursor(id) { const s = get(id); await sync(s); return { history: s.history, to_seq: s.items.at(-1)?.seq ?? 0 } },
     async interrupt(params) { const s = get(params.session_id); if (!s.worker || !s.busy) return { settled: true }; return s.worker.interrupt(s.native) },
     async close(params) { const s = get(params.session_id); if (s.busy) await driver.interrupt(params); rt.assistantPid(s.id, 0); s.route?.release(); s.worker?.stop(); s.worker = null; s.busy = false; await save(); rt.sessionsChanged(0) },
-    async modes(params) { const s = get(params.session_id); const mode = params.permission_mode || s.mode; assistantPolicy(mode, s.memoryDir); if (s.busy && mode !== s.mode) throw new RpcError('conversation is busy', 'busy'); if (params.env) s.env = { ...params.env }; const provider = await worker(s); await provider.modes(s.native, assistantPolicy(mode, s.memoryDir)); s.mode = mode; await save(); rt.sessionsChanged(0) },
+    async modes(params) {
+      const s = get(params.session_id), mode = params.permission_mode || s.mode
+      assistantPolicy(mode, s.memoryDir)
+      if (s.busy && (mode !== s.mode || params.model && !sameModel(catalog, params.model, s.model) || params.effort && params.effort !== s.effort)) throw new RpcError('conversation is busy', 'busy')
+      if (params.env) s.env = { ...params.env }
+      const provider = await worker(s)
+      const selectedModel = params.model ? nativeModel(catalog, params.model) : ''
+      await provider.modes(s.native, { ...assistantPolicy(mode, s.memoryDir), ...(selectedModel ? { model: selectedModel } : {}), ...(params.effort ? { effort: params.effort } : {}) })
+      s.mode = mode; if (selectedModel) s.model = selectedModel; if (params.effort) s.effort = params.effort
+      await save(); rt.sessionsChanged(0)
+    },
     hasLocalClient() { return false },
   }
   rt = createRuntime(driver, { runtime: runtimeId, name, version: '0.2.0', launcher: runtimeId, launchers: [launcher], assistant: true, assistantEnvironment: true,
-    readonly: true, answerFirst: 'phone', ...options.runtimeOptions })
+    modelSwitch: true, readonly: true, answerFirst: 'phone', ...options.runtimeOptions })
   return { runtime: rt, driver, sessions, mcpStats: mcp.stats,
     async start() {
       stopped = false; await ledger.load()
@@ -213,6 +239,7 @@ export function createAssistantBridge(profile, options = {}) {
         }
         await save()
       } catch (e) { if (e.code !== 'ENOENT') throw e }
+      if (driver.models) await driver.models().catch(() => {})
       await rt.start(); timer = setInterval(() => { if (!stopped) for (const s of sessions.values()) if (s.worker && (s.busy || rt.watching(s.id))) void sync(s).catch(() => {}) }, 1000); timer.unref?.()
     },
     async stop() { stopped = true; clearInterval(timer); for (const s of sessions.values()) { rt.assistantPid(s.id, 0); s.worker?.stop() } mcp.stop(); historyReader.stop(); rt.stop(); await saving },

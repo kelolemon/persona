@@ -6,6 +6,8 @@ commands and desktop selectors live in a local configuration, so a private provi
 TraeX can also run Persona Assistant conversations through dedicated native workers. Enable `assistant` on its
 app-server profile. Aime and DoubaoWork currently support Agent conversations; their native Assistant adapters are
 still pending. Details and configuration are in the integration guide linked below.
+The native CLI supplies the model catalog and default. Bind the main conversation to the Assistant launcher in
+Settings → Models; a choice for a new conversation applies only to that conversation.
 
 ```sh
 node integrations/session-bridge/companion.mjs --config <configuration.json> --check

@@ -194,6 +194,16 @@ The assistant owns separate execution processes, conversation IDs, working direc
 Persona context is supplied through the native application-context channel before the separate user input. Ordinary
 Agent sessions never receive the Assistant MCP endpoint or environment.
 
+The model picker reads the CLI's native `model/list` catalog, including pagination and reasoning choices. Native
+configuration selectors stay distinct from upstream model names. The CLI's effective configuration determines the
+default model and its reasoning level. Model discovery uses a passive client and creates no Assistant worker or chat.
+Selecting a model for a new conversation and changing models on an idle conversation both reach the native backend;
+a running conversation refuses a model change instead of silently ignoring it.
+
+Set the main conversation's provider under Settings → Models → Main conversation to the Assistant launcher. Choosing
+a model in a new conversation's picker does not change the main conversation's binding. A main conversation still
+bound to a signed-out CLI can keep the web onboarding gate active even when another Assistant launcher is available.
+
 The MCP endpoint is bound to loopback, authenticated by a per-worker token, and scoped to one assistant conversation.
 Native MCP transport approval is accepted only for that endpoint and its known tools; Persona still decides tool gates
 and confirmations. Plan mode uses the native read-only sandbox and refuses memory writes. Shared memory helper paths

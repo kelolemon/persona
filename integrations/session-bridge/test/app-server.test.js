@@ -33,6 +33,23 @@ test('listing follows every page and never resumes a viewed conversation', async
   assert.equal(peer.calls.filter(c => c.method === 'thread/resume').length, 0)
   api.stop()
 })
+test('model discovery keeps native selectors, effective default and all visible pages without creating a thread', async () => {
+  const { api, peer } = setup((m, p) => {
+    if (m === 'model/list') return p.cursor ? { data: [{ id: 'native-b', model: 'upstream-b', displayName: 'Model B', supportedReasoningEfforts: [{ reasoningEffort: 'high' }], defaultReasoningEffort: 'high' }], nextCursor: null }
+      : { data: [{ id: 'native-a', model: 'upstream-a', displayName: 'Model A', isDefault: true }, { id: 'hidden', model: 'hidden', hidden: true }], nextCursor: 'page2' }
+    if (m === 'config/read') return { config: { model: 'upstream-b', model_reasoning_effort: 'high', api_key: 'must-not-leave-native-config' } }
+    return {}
+  })
+  const catalog = await api.models({ refresh: true })
+  assert.deepEqual(catalog.map(m => m.id), ['native-a', 'native-b'])
+  assert.equal(catalog[0].default, false); assert.equal(catalog[1].default, true)
+  assert.deepEqual(catalog[1].aliases, ['upstream-b']); assert.deepEqual(catalog[1].efforts, ['high'])
+  assert.equal(catalog[1].default_effort, 'high')
+  assert.equal(JSON.stringify(catalog).includes('must-not-leave'), false)
+  assert.equal(peer.calls.some(c => c.method === 'thread/start'), false)
+  assert.ok(peer.calls.filter(c => c.method === 'model/list').every(c => c.params.forceRefresh === true))
+  api.stop()
+})
 test('a running turn is steered using its exact turn id', async () => {
   const { api, peer } = setup(m => m === 'initialize' ? {} : m === 'thread/read' ? { thread: { ...thread, turns: [{ id: 'active-turn', status: 'inProgress', items: [] }] } } : {})
   await api.send('original', { text: 'Follow up' })
@@ -40,6 +57,14 @@ test('a running turn is steered using its exact turn id', async () => {
   assert.equal(steer.params.expectedTurnId, 'active-turn')
   assert.equal(steer.params.threadId, 'original')
   assert.equal(peer.calls.some(c => c.method === 'turn/start'), false)
+  api.stop()
+})
+test('persisted turn failures remain visible when history is read by a different process', async () => {
+  const { api } = setup(m => m === 'thread/read' ? { thread: { ...thread, turns: [{ id: 'failed-turn', status: 'failed', items: [{ id: 'input', type: 'userMessage', content: [{ type: 'text', text: 'Hello' }] }], error: { message: 'The selected model is unavailable' } }] } } : {})
+  const result = await api.read('original')
+  assert.equal(result.meta.status, 'offline')
+  assert.equal(result.items.at(-1).kind, 'notice')
+  assert.equal(result.items.at(-1).text, 'The selected model is unavailable')
   api.stop()
 })
 test('failed steering never falls back to another turn', async () => {

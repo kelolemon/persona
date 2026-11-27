@@ -5,6 +5,7 @@ import { httpSessions } from './http.js'
 import { browserSessions } from './browser.js'
 import { fingerprint, bridgeSessionId } from './map.js'
 import { Ledger } from './ledger.js'
+import { nativeModel } from './models.js'
 
 export function createSessionBridge(profile, options = {}) {
   const runtimeId = `session-bridge-${profile.id}`, sessions = new Map(), refreshing = new Map(), deltas = new Map()
@@ -30,6 +31,7 @@ export function createSessionBridge(profile, options = {}) {
     disconnected: () => { for (const key of deltas.keys()) rt.streamEnd(key); deltas.clear(); for (const s of sessions.values()) s.offline = true; rt.sessionsChanged(0) },
   }
   const provider = options.provider ?? ({ 'app-server': appServer, http: httpSessions, browser: browserSessions }[profile.type])(profile, hooks, options)
+  const launcher = { name: runtimeId, display_name: profile.name, agent: runtimeId, model: '', prompt_optional: profile.type !== 'browser' && !profile.routes?.create?.first_message_sent }
   const report = err => options.log?.(`${profile.id}: ${err.code ?? 'provider unavailable'}`)
   function state(id) {
     if (!sessions.has(id)) sessions.set(id, { items: [], generation: 0, history: `${runtimeId}:${fingerprint(id)}`, loaded: false })
@@ -95,6 +97,13 @@ export function createSessionBridge(profile, options = {}) {
   }
   const driver = {
     async listSessions() { return [...sessions].map(([id, s]) => row(id, s)) },
+    ...(typeof provider.models === 'function' ? { async models(params = {}) {
+      if (params.launcher && params.launcher !== runtimeId) throw new RpcError('launcher belongs to another provider', 'launcher_missing')
+      const models = await provider.models({ refresh: params.refresh === true })
+      launcher.models = models; launcher.model = models.find(m => m.default)?.id || ''
+      rt.launchersChanged([launcher])
+      return { agent: runtimeId, models }
+    } } : {}),
     async listHistory(params) { await refresh(); return rt.history([...sessions].map(([id, s]) => row(id, s)), params) },
     async items(params) {
       const s = await sync(nativeId(params.session_id))
@@ -116,7 +125,8 @@ export function createSessionBridge(profile, options = {}) {
       if (params.launcher && params.launcher !== runtimeId) throw new RpcError('launcher belongs to another provider', 'launcher_missing')
       if (profile.routes?.create?.first_message_sent && !params.prompt?.trim()) throw new RpcError('enter a first message', 'invalid_input')
       const create = async () => {
-        const meta = await provider.create(params), id = String(meta.id)
+        const selectedModel = params.model ? nativeModel(launcher.models ?? [], params.model) : params.model
+        const meta = await provider.create({ ...params, model: selectedModel }), id = String(meta.id)
         const s = state(id); s.meta = meta
         try { if (!meta.first_message_sent && (params.prompt || params.images?.length)) await provider.send(id, { text: params.prompt, images: params.images, client_msg_id: params.client_msg_id }) }
         catch (err) {
@@ -134,10 +144,10 @@ export function createSessionBridge(profile, options = {}) {
     ...(provider.rename ? { async rename(params) { return provider.rename(nativeId(params.session_id), params.title) } } : {}),
   }
   rt = createRuntime(driver, { runtime: runtimeId, name: profile.name, version: '0.1.0', launcher: provider.create ? runtimeId : undefined,
-    launchers: provider.create ? [{ name: runtimeId, display_name: profile.name, agent: runtimeId, model: '', prompt_optional: profile.type !== 'browser' && !profile.routes?.create?.first_message_sent }] : [],
+    launchers: provider.create ? [launcher] : [],
     answerFirst: 'phone', ...options.runtimeOptions })
   return { runtime: rt, driver, provider, sessions, refresh, sync,
-    async start() { stopped = false; await ledger.load(); await refresh().catch(report); await rt.start(); timer = setInterval(() => void poll(), profile.poll_ms ?? 3000); timer.unref?.() },
+    async start() { stopped = false; await ledger.load(); await refresh().catch(report); if (driver.models) await driver.models().catch(report); await rt.start(); timer = setInterval(() => void poll(), profile.poll_ms ?? 3000); timer.unref?.() },
     async stop() { stopped = true; clearInterval(timer); provider.stop?.(); rt.stop() },
   }
 }

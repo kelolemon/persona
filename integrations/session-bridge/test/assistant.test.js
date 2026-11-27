@@ -24,7 +24,8 @@ async function fixture(t) {
     workers.push(worker); return worker
   }
   const bridge = createAssistantBridge(PROFILE, { stateDir: directory, providerFactory: factory,
-    readerFactory: () => ({ read: async id => ({ meta: records.get(id), items: records.get(id).items }), stop() {} }),
+    readerFactory: () => ({ read: async id => ({ meta: records.get(id), items: records.get(id).items }),
+      models: async () => [{ id: 'native-default', name: 'Native Default', default: true, resolved: 'upstream-default', aliases: ['upstream-default'] }, { id: 'native-second', name: 'Native Second', resolved: 'upstream-second' }], stop() {} }),
     runtimeOptions: { socketPath: node.path, refreshMs: 0 } })
   t.after(() => bridge.stop()); await bridge.start(); await node.ready
   return { directory, node, bridge, records, workers, factory }
@@ -33,9 +34,27 @@ test('assistant registration advertises only the dedicated launcher and environm
   const { node } = await fixture(t)
   assert.equal(node.hello.caps.assistant, true)
   assert.equal(node.hello.caps.assistant_environment, true)
+  assert.equal(node.hello.caps.models, true)
+  assert.equal(node.hello.caps.model, true)
   assert.equal(node.hello.caps.readonly, true)
   assert.equal(node.hello.caps.supervision_policy, undefined)
   assert.equal(node.hello.launchers[0].assistant_for, 'session-bridge-local')
+  assert.equal(node.hello.launchers[0].model, 'native-default')
+})
+test('the model picker returns native choices and selected models reach both new and existing assistants', async t => {
+  const { bridge, node, workers } = await fixture(t)
+  const catalog = await node.peer.call('launchers.models', { launcher: 'session-bridge-local-assistant', refresh: true })
+  assert.deepEqual(catalog.models.map(m => m.id), ['native-default', 'native-second'])
+  assert.equal(workers.length, 0)
+  const { session } = await bridge.driver.start({ assistant: true, cwd: '/assistant', model: 'native-second' })
+  assert.equal(workers[0].calls[0].params.model, 'upstream-second')
+  await bridge.driver.modes({ session_id: session.session_id, model: 'native-default', effort: 'high' })
+  assert.equal(workers[0].calls.at(-1).params.model, 'upstream-default')
+  assert.equal(workers[0].calls.at(-1).params.effort, 'high')
+  assert.equal((await bridge.driver.listSessions())[0].model, 'upstream-default')
+  await bridge.driver.send({ session_id: session.session_id, assistant: true, text: 'hello', model: 'upstream-default' })
+  assert.equal(workers[0].calls.at(-1).params.native_options.model, 'upstream-default')
+  await assert.rejects(bridge.driver.modes({ session_id: session.session_id, model: 'native-second' }), e => e.code === 'busy')
 })
 test('assistant startup has no prompt and each conversation gets a dedicated environment', async t => {
   const { bridge, workers } = await fixture(t)

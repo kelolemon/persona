@@ -3,13 +3,16 @@ import { parseArgs } from 'node:util'
 import { dirname, join } from 'node:path'
 import { configPath, loadConfig } from './lib/config.js'
 import { createSessionBridge } from './lib/runtime.js'
+import { createAssistantBridge } from './lib/assistant.js'
 
 const { values } = parseArgs({ options: { config: { type: 'string' }, socket: { type: 'string' }, check: { type: 'boolean' }, profile: { type: 'string' } } })
 const path = values.config ?? configPath()
 const config = await loadConfig(path)
 const profiles = config.profiles.filter(p => !values.profile || p.id === values.profile)
 if (!profiles.length) throw new Error('the selected provider does not exist')
+const assistants = values.check ? [] : profiles.filter(p => p.assistant).map(profile => createAssistantBridge(profile, { stateDir: join(dirname(path), 'session-bridge-assistants'), runtimeOptions: values.socket ? { socketPath: values.socket } : {} }))
 const bridges = profiles.map(profile => createSessionBridge(profile, { stateDir: join(dirname(path), 'session-bridge-receipts'),
+  ignoreSession: id => assistants.some(bridge => [...bridge.sessions.values()].some(session => session.native === id)),
   log: message => process.stderr.write(`persona-session-bridge: ${message}\n`), runtimeOptions: values.socket ? { socketPath: values.socket } : {} }))
 if (values.check) {
   let failed = false
@@ -20,11 +23,12 @@ if (values.check) {
   }
   process.exit(failed ? 1 : 0)
 }
-await Promise.all(bridges.map(bridge => bridge.start()))
+const all = [...bridges, ...assistants]
+await Promise.all(all.map(bridge => bridge.start()))
 const connectionDeadline = Date.now() + 10_000
-while (Date.now() < connectionDeadline && !bridges.every(bridge => bridge.runtime.ready)) await new Promise(resolve => setTimeout(resolve, 100))
-process.stderr.write(`persona-session-bridge: ${bridges.filter(bridge => bridge.runtime.ready).length}/${bridges.length} providers registered with Persona; open Agents to view them\n`)
+while (Date.now() < connectionDeadline && !all.every(bridge => bridge.runtime.ready)) await new Promise(resolve => setTimeout(resolve, 100))
+process.stderr.write(`persona-session-bridge: ${all.filter(bridge => bridge.runtime.ready).length}/${all.length} providers registered with Persona\n`)
 const alive = setInterval(() => {}, 1 << 30)
 for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => {
-  clearInterval(alive); void Promise.all(bridges.map(bridge => bridge.stop())).finally(() => process.exit(0))
+  clearInterval(alive); void Promise.all(all.map(bridge => bridge.stop())).finally(() => process.exit(0))
 })

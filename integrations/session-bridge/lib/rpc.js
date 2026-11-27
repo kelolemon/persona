@@ -42,6 +42,7 @@ export class JsonRpc extends EventEmitter {
 export async function stdio(profile, options = {}) {
   const child = (options.spawn ?? spawn)(profile.command, profile.args, { cwd: profile.cwd, env: { ...process.env, ...profile.env }, stdio: ['pipe', 'pipe', 'pipe'], shell: false })
   const rpc = new JsonRpc(msg => child.stdin.write(JSON.stringify(msg) + '\n'), () => child.kill(), profile.timeout_ms)
+  rpc.pid = child.pid
   const lines = createInterface({ input: child.stdout })
   lines.on('line', line => { try { rpc.receive(JSON.parse(line)) } catch {} })
   // Provider diagnostics can contain prompts or credentials. Keep them out of bridge logs.

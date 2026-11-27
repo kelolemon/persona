@@ -46,11 +46,12 @@ export function appServer(profile, hooks = {}, options = {}) {
     if (connecting) return connecting
     connecting = (async () => {
       const peer = await (options.connect ?? stdio)(profile)
+      hooks.process?.(peer.pid ?? 0)
       peer.on('notification', ({ method, params }) => {
         const id = params?.threadId ?? params?.thread?.id
         if (method === 'serverRequest/resolved') approvals.get(params.requestId)?.abort()
         if (method === 'turn/started') turns.set(id, params.turn.id)
-        if (method === 'turn/completed') { turns.delete(id); hooks.streamEnd?.(id) }
+        if (method === 'turn/completed') { turns.delete(id); hooks.completed?.(id, params.turn); hooks.streamEnd?.(id) }
         if (method === 'item/agentMessage/delta') hooks.delta?.(id, params.itemId, params.delta)
         if (method === 'item/completed' || method === 'turn/completed' || method === 'thread/status/changed') hooks.changed?.(id)
       })
@@ -64,15 +65,27 @@ export function appServer(profile, hooks = {}, options = {}) {
             const answer = await hooks.ask({ ...card, kind: 'permission', tool_name: request.method.includes('command') ? 'Bash' : 'Edit', tool_input: { command: p.command, cwd: p.cwd, reason: p.reason }, summary: p.reason || p.command || 'File change' }, ctl.signal)
             if (ctl.signal.aborted) return
             peer.reply(request.id, { decision: answer.allow === true ? 'accept' : 'decline' })
+          } else if (request.method === 'mcpServer/elicitation/request' && p.mode === 'form' && p._meta?.codex_approval_kind === 'mcp_tool_call') {
+            let allow
+            if (hooks.mcpApproval) allow = await hooks.mcpApproval(p)
+            else {
+              const answer = await hooks.ask({ ...card, kind: 'permission', tool_name: p._meta.tool_name || p.serverName, tool_input: p._meta.tool_params || {}, summary: p.message }, ctl.signal)
+              allow = answer.allow === true
+            }
+            if (ctl.signal.aborted) return
+            peer.reply(request.id, { action: allow ? 'accept' : 'decline', ...(allow ? { content: {} } : {}) })
           } else if (request.method === 'item/tool/requestUserInput') {
             const answer = await hooks.ask({ ...card, kind: 'question', questions: (p.questions ?? []).map(q => ({ question: q.question, header: q.header, options: q.options, id: q.id })) }, ctl.signal)
             if (ctl.signal.aborted) return
             peer.reply(request.id, { answers: answer.answers ?? {} })
+          } else if (request.method === 'item/tool/call' && hooks.tool) {
+            const result = await hooks.tool(p, ctl.signal)
+            if (!ctl.signal.aborted) peer.reply(request.id, result)
           } else peer.reject(request.id, 'unsupported provider interaction')
         } catch { if (!peer.closed && !ctl.signal.aborted) peer.reject(request.id, 'interaction cancelled') }
         finally { approvals.delete(request.id) }
       })
-      peer.on('disconnect', () => { loaded.clear(); turns.clear(); for (const a of approvals.values()) a.abort(); approvals.clear(); hooks.disconnected?.() })
+      peer.on('disconnect', () => { loaded.clear(); turns.clear(); for (const a of approvals.values()) a.abort(); approvals.clear(); hooks.process?.(0); hooks.disconnected?.() })
       try {
         await peer.call('initialize', { clientInfo: { name: 'persona-session-bridge', version: '0.1.0' }, capabilities: { experimentalApi: true } })
         peer.notify('initialized'); rpc = peer; return peer
@@ -130,9 +143,9 @@ export function appServer(profile, hooks = {}, options = {}) {
       const turnId = turns.get(id)
       const blocks = input(params)
       if (turnId) {
-        await peer.call('turn/steer', { threadId: id, expectedTurnId: turnId, input: blocks })
+        await peer.call('turn/steer', { threadId: id, expectedTurnId: turnId, input: blocks, ...(params.native_options?.additionalContext ? { additionalContext: params.native_options.additionalContext } : {}) })
       } else {
-        const result = await peer.call('turn/start', { threadId: id, input: blocks, ...(profile.turn ?? {}), ...(params.client_msg_id ? { userMessageId: params.client_msg_id } : {}) })
+        const result = await peer.call('turn/start', { ...(profile.turn ?? {}), ...(params.native_options ?? {}), threadId: id, input: blocks, ...(params.client_msg_id ? { userMessageId: params.client_msg_id } : {}) })
         if (result.turn?.id) turns.set(id, result.turn.id)
       }
       fresh.delete(id)
@@ -141,7 +154,7 @@ export function appServer(profile, hooks = {}, options = {}) {
     },
     async create(params) {
       const peer = await connect()
-      const result = await peer.call('thread/start', { ...(profile.start ?? {}), ...(params.cwd ? { cwd: params.cwd } : {}), ...(params.model ? { model: params.model } : {}) })
+      const result = await peer.call('thread/start', { ...(profile.start ?? {}), ...(params.native_options ?? {}), ...(params.cwd ? { cwd: params.cwd } : {}), ...(params.model ? { model: params.model } : {}) })
       loaded.add(result.thread.id)
       fresh.add(result.thread.id)
       return row(result.thread)
@@ -154,6 +167,8 @@ export function appServer(profile, hooks = {}, options = {}) {
       hooks.changed?.(id); return {}
     },
     async rename(id, title) { await (await connect()).call('thread/name/set', { threadId: id, name: title }); hooks.changed?.(id) },
+    async modes(id, settings) { await (await connect()).call('thread/settings/update', { threadId: id, ...settings }) },
+    async resume(id) { await (await connect()).call('thread/resume', { threadId: id }); loaded.add(id) },
     stop() { closed = true; for (const a of approvals.values()) a.abort(); rpc?.close() },
   }
 }

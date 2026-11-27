@@ -67,6 +67,7 @@ export function createSessionBridge(profile, options = {}) {
   async function refresh() {
     const rows = await provider.list(), seen = new Set()
     for (const meta of rows) {
+      if (options.ignoreSession?.(String(meta.id))) continue
       const id = String(meta.id); seen.add(id)
       const s = state(id), status = profile.type === 'browser' && s.loaded && rt.watching(keyOf(id)) ? s.meta.status : meta.status
       s.meta = { ...s.meta, ...meta, status }; s.offline = false

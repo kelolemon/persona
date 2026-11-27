@@ -25,6 +25,7 @@ export async function loadConfig(path = configPath()) {
     if (!/^[a-z][a-z0-9_-]{0,63}$/.test(p.id ?? '') || ids.has(p.id)) throw new Error('each profile needs a unique id containing letters, digits, underscores or dashes')
     ids.add(p.id)
     if (!['app-server', 'http', 'browser'].includes(p.type)) throw new Error(`${p.id}: unsupported transport`)
+    if (p.assistant && p.type !== 'app-server') throw new Error(`${p.id}: assistant support requires a verified app-server backend`)
     if (typeof p.name !== 'string' || !p.name.trim()) throw new Error(`${p.id}: name is required`)
     if (p.type === 'app-server' && (typeof p.command !== 'string' || !Array.isArray(p.args))) throw new Error(`${p.id}: command and args are required`)
     if (p.external_queue && (typeof p.external_queue.command !== 'string' || !Array.isArray(p.external_queue.args) || !p.external_queue.args.includes('{id}') || !p.external_queue.args.includes('{text}'))) throw new Error(`${p.id}: external_queue needs a command and separate id/text arguments`)

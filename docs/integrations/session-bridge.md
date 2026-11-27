@@ -175,3 +175,28 @@ send or new-conversation request. Receipts contain input fingerprints and provid
 If the connection ends after submission and before acknowledgement, delivery is marked unknown and cannot be retried
 automatically. Inspect the original provider conversation before sending a new message. An empty or corrupt receipt
 file must be repaired before writes; silently discarding it would risk duplicate delivery.
+
+## Native Assistant conversations
+
+An app-server profile can enable a dedicated Persona assistant launcher with:
+
+```json
+{"assistant": {"name": "My CLI Assistant"}}
+```
+
+The launcher declares Assistant support and uses `assistant_for` to identify the ordinary Agent launcher it serves.
+The assistant owns separate execution processes, conversation IDs, working directories and per-worker environments.
+Persona context is supplied through the native application-context channel before the separate user input. Ordinary
+Agent sessions never receive the Assistant MCP endpoint or environment.
+
+The MCP endpoint is bound to loopback, authenticated by a per-worker token, and scoped to one assistant conversation.
+Native MCP transport approval is accepted only for that endpoint and its known tools; Persona still decides tool gates
+and confirmations. Plan mode uses the native read-only sandbox and refuses memory writes. Shared memory helper paths
+must remain below the supplied memory directory, including after resolving symlinks.
+
+Assistant metadata and delivery receipts persist without credentials or environment snapshots. Viewing restored history
+does not spawn an execution worker. The next send creates a dedicated process using the newest environment supplied by
+Persona and resumes the original native conversation. Closing an assistant stops its worker and retains its history.
+
+This feature currently requires the app-server protocol. HTTP session APIs and desktop chat pages are not declared as
+Assistant backends until their original services can provide the corresponding tool, context and permission controls.

@@ -6,6 +6,7 @@ import { browserSessions } from './browser.js'
 import { fingerprint, bridgeSessionId } from './map.js'
 import { Ledger } from './ledger.js'
 import { nativeModel } from './models.js'
+import { PermissionStore, permissionModes, permissionPolicy, startPermissions } from './permissions.js'
 
 export function createSessionBridge(profile, options = {}) {
   const runtimeId = `session-bridge-${profile.id}`, sessions = new Map(), refreshing = new Map(), deltas = new Map()
@@ -31,7 +32,10 @@ export function createSessionBridge(profile, options = {}) {
     disconnected: () => { for (const key of deltas.keys()) rt.streamEnd(key); deltas.clear(); for (const s of sessions.values()) s.offline = true; rt.sessionsChanged(0) },
   }
   const provider = options.provider ?? ({ 'app-server': appServer, http: httpSessions, browser: browserSessions }[profile.type])(profile, hooks, options)
-  const launcher = { name: runtimeId, display_name: profile.name, agent: runtimeId, model: '', prompt_optional: profile.type !== 'browser' && !profile.routes?.create?.first_message_sent }
+  const controls = profile.type === 'app-server' && typeof provider.modes === 'function'
+  const permissions = controls ? new PermissionStore(join(options.stateDir, `${profile.id}-permissions.json`)) : null
+  const launcher = { name: runtimeId, display_name: profile.name, agent: runtimeId, model: '', prompt_optional: profile.type !== 'browser' && !profile.routes?.create?.first_message_sent,
+    ...(controls ? { permission_modes: permissionModes } : {}) }
   const report = err => options.log?.(`${profile.id}: ${err.code ?? 'provider unavailable'}`)
   function state(id) {
     if (!sessions.has(id)) sessions.set(id, { items: [], generation: 0, history: `${runtimeId}:${fingerprint(id)}`, loaded: false })
@@ -66,9 +70,11 @@ export function createSessionBridge(profile, options = {}) {
     return { session_id: keyOf(id), title: meta?.title || profile.name, cwd: meta?.cwd || profile.cwd || '',
       status: s.offline ? 'offline' : meta?.status ?? 'done', updated_at: meta?.updated_at ?? new Date(0).toISOString(), started_at: meta?.started_at,
       rev: Number.parseInt(fingerprint(s.items).slice(0, 12), 16), model: meta?.model,
+      permission_mode: permissions?.get(id),
       space_id: profile.id, space_name: profile.name, last_text: s.items.findLast(item => item.role === 'assistant' && item.kind === 'text')?.text ?? '' }
   }
   async function refresh() {
+    await permissions?.load()
     const rows = await provider.list(), seen = new Set()
     for (const meta of rows) {
       if (options.ignoreSession?.(String(meta.id))) continue
@@ -89,9 +95,11 @@ export function createSessionBridge(profile, options = {}) {
     } finally { polling = false }
   }
   async function send(id, params, deduplicate = true) {
+    await permissions?.load()
     const s = await sync(id)
     if (s.meta.can_send === false) throw new RpcError('the provider marks this conversation as read-only; start a new one', 'read_only')
-    const operation = () => provider.send(id, params)
+    const mode = permissions?.get(id)
+    const operation = () => provider.send(id, { ...params, ...(mode ? { native_options: { ...params.native_options, ...permissionPolicy(mode) } } : {}) })
     const outcome = deduplicate && params.client_msg_id ? await ledger.run(`send:${id}:${params.client_msg_id}`, { text: params.text, images: params.images }, operation) : await operation()
     s.meta.status = 'working'; rt.sessionsChanged(0); return outcome
   }
@@ -124,11 +132,20 @@ export function createSessionBridge(profile, options = {}) {
     ...(provider.create ? { async start(params) {
       if (params.launcher && params.launcher !== runtimeId) throw new RpcError('launcher belongs to another provider', 'launcher_missing')
       if (profile.routes?.create?.first_message_sent && !params.prompt?.trim()) throw new RpcError('enter a first message', 'invalid_input')
+      const mode = params.readonly === true ? 'plan' : params.permission_mode || undefined
+      if (mode) {
+        if (!controls) throw new RpcError('this backend cannot enforce the requested permission mode', 'readonly_unsupported')
+        permissionPolicy(mode)
+      }
+      await permissions?.load()
       const create = async () => {
         const selectedModel = params.model ? nativeModel(launcher.models ?? [], params.model) : params.model
-        const meta = await provider.create({ ...params, model: selectedModel }), id = String(meta.id)
+        const meta = await provider.create({ ...params, model: selectedModel, ...(mode ? { native_options: startPermissions(mode) } : {}) }), id = String(meta.id)
         const s = state(id); s.meta = meta
-        try { if (!meta.first_message_sent && (params.prompt || params.images?.length)) await provider.send(id, { text: params.prompt, images: params.images, client_msg_id: params.client_msg_id }) }
+        try {
+          if (mode) await permissions.set(id, mode)
+          if (!meta.first_message_sent && (params.prompt || params.images?.length)) await provider.send(id, { text: params.prompt, images: params.images, client_msg_id: params.client_msg_id, ...(mode ? { native_options: permissionPolicy(mode) } : {}) })
+        }
         catch (err) {
           const error = new RpcError('conversation was created but its first message was not confirmed', 'delivery_unknown', { delivered: 'unknown', session_id: keyOf(id), provider_error: err.code })
           error.cause = err; throw error
@@ -136,14 +153,26 @@ export function createSessionBridge(profile, options = {}) {
         if (params.prompt || params.images?.length) s.meta.status = 'working'
         rt.sessionsChanged(0); return { id }
       }
-      const result = params.client_msg_id ? await ledger.run(`start:${params.client_msg_id}`, { prompt: params.prompt, images: params.images, cwd: params.cwd, model: params.model }, create) : await create()
+      const result = params.client_msg_id ? await ledger.run(`start:${params.client_msg_id}`, { prompt: params.prompt, images: params.images, cwd: params.cwd, model: params.model, ...(mode ? { permission_mode: mode } : {}) }, create) : await create()
       if (!sessions.get(result.id)?.meta) await sync(result.id)
       return { session: { ...row(result.id, state(result.id)), started_by_persona: true } }
+    } } : {}),
+    ...(controls ? { async modes(params) {
+      const id = nativeId(params.session_id); await permissions.load()
+      const s = await sync(id)
+      if (s.meta.status === 'working') throw new RpcError('finish the current turn before changing session settings', 'busy')
+      const previous = permissions.get(id), mode = params.permission_mode || previous
+      const settings = { ...(mode ? permissionPolicy(mode) : {}), ...(params.model ? { model: nativeModel(launcher.models ?? [], params.model) } : {}), ...(params.effort ? { effort: params.effort } : {}) }
+      if (mode) await permissions.set(id, mode)
+      try { await provider.modes(id, settings) }
+      catch (error) { if (error.data?.delivered !== 'unknown') await permissions.set(id, previous); throw error }
+      if (params.model) s.meta.model = settings.model
+      rt.sessionsChanged(0); return {}
     } } : {}),
     ...(provider.interrupt ? { async interrupt(params) { return provider.interrupt(nativeId(params.session_id)) } } : {}),
     ...(provider.rename ? { async rename(params) { return provider.rename(nativeId(params.session_id), params.title) } } : {}),
   }
-  rt = createRuntime(driver, { runtime: runtimeId, name: profile.name, version: '0.1.0', launcher: provider.create ? runtimeId : undefined,
+  rt = createRuntime(driver, { runtime: runtimeId, name: profile.name, version: '0.2.0', launcher: provider.create ? runtimeId : undefined, readonly: controls, modelSwitch: controls,
     launchers: provider.create ? [launcher] : [],
     answerFirst: 'phone', ...options.runtimeOptions })
   return { runtime: rt, driver, provider, sessions, refresh, sync,

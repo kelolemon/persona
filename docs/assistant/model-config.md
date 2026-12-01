@@ -8,6 +8,11 @@
 
 The home page has six category rows and separate **AI twin runs** and **Lark /agent** rows, each showing whether it is separately configured or follows Agents, and the **Meeting minutes** and **In-meeting conversation** rows, each showing whether it is separately configured or follows its category. “Applies To” remains read-only and collapsed by default; those rows open their own editors rather than a category. The manager supplies the catalog and descriptions (forwarded by hub; see “Who owns models” below). Model names take priority; provider details live in the editor. “Unverified” is not repeated across the home page, but real errors and rate limits still appear.
 
+Runtime launchers with explicit permission controls can be configured as Agent defaults. Their current launcher and
+model identity must match the node's model-check response. This does not grant zero-tool API execution to an arbitrary
+runtime or admit external adapters as defaults. Main chat and supervisor selections remain separate from the Agents
+default, and named task tiers retain their own launcher choices until the active model profile is edited.
+
 | Category | Preserved configuration ID | Scope |
 | --- | --- | --- |
 | Conversation defaults | `assistant` | Direct chats with the current persona, scheduled tasks, a meeting's room conversation unless the In-meeting conversation is separately configured (`meeting.room`, #7980) |

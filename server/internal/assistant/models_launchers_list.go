@@ -108,10 +108,10 @@ func (s *Service) launcherParams(ctx context.Context, machine, name string, para
 func machineSource(source string) bool { return source == "zshrc" || source == "path" }
 
 // listedRCLauncher: Settings › Model providers lists l from a computer's list. A runtime's launcher without model
-// configuration (DSH, node/runtimes.go) is not.
+// configuration is not. Explicit per-launcher permission controls also make a runtime configurable for Agent starts.
 func listedRCLauncher(l proto.Launcher) bool {
 	return !proto.IsExternalLauncher(l.Name) && l.Source != proto.ExternalLauncherSource &&
-		(l.Source == "" || machineSource(l.Source) || l.Agent == "agy" || l.Agent == "omp")
+		(l.Source == "" || machineSource(l.Source) || l.Agent == "agy" || l.Agent == "omp" || l.PermissionModes != 0)
 }
 
 // launcherViews is the whole list: managed first (newest last), then ~/.zshrc ones by name; hidden ones flagged.

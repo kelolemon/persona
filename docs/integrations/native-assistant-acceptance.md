@@ -19,6 +19,11 @@ A live Persona task also verified the full path: a TraeX Assistant planned a sin
 returned its requested marker, and the same Assistant called `task_review` to accept the result. The worker and
 supervisor both used the original account and native model.
 
+Default task dispatch was also verified on 2026-12-01 after configuring Agents and the active profile's worker tiers
+for the ordinary TraeX bridge. The planner omitted launcher, model, tier and effort. Persona selected TraeX with
+GPT-6.1-Sol in plan mode, the worker actually read a fixture file, and its TraeX supervisor accepted the result through
+`task_review`. A separate native sandbox probe attempted a write, which was refused without creating the file.
+
 `lib/native-fetch.js` keeps requests inside the existing desktop renderer so the application owns authentication,
 cookies and request signing. It verifies the original account and configured service origin before sending. Response
 bodies stream through a temporary debugger binding. Cancellation, disconnection and renderer reload stop pending

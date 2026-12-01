@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createSessionBridge } from '../lib/runtime.js'
@@ -73,4 +73,43 @@ test('creation endpoints that already send the first message never send it twice
   await bridge.driver.start({ prompt: 'Already submitted', client_msg_id: 'start-once' })
   await bridge.driver.start({ prompt: 'Already submitted', client_msg_id: 'start-once' })
   assert.equal(api.creates, 1); assert.equal(api.sends.length, 0)
+})
+
+test('read-only app-server starts apply sandbox controls before the first prompt and retain them after restart', async t => {
+  const stateDir = await temporary(t), api = provider(), creates = [], changes = []
+  const create = api.create
+  api.create = async p => { creates.push(p); return create.call(api, p) }
+  api.modes = async (id, settings) => changes.push({ id, settings })
+  const profile = { id: 'native', name: 'Native', type: 'app-server' }
+  let bridge = createSessionBridge(profile, { stateDir, provider: api }); await bridge.refresh()
+  const { session } = await bridge.driver.start({ prompt: 'Read status', permission_mode: 'plan' })
+  assert.equal(creates[0].native_options.sandbox, 'read-only')
+  assert.equal(api.sends[0].params.native_options.sandboxPolicy.type, 'readOnly')
+  assert.equal(api.sends[0].params.text, 'Read status')
+  assert.equal(session.permission_mode, 'plan')
+  await bridge.stop()
+  bridge = createSessionBridge(profile, { stateDir, provider: api }); t.after(() => bridge.stop()); await bridge.refresh()
+  await bridge.driver.send({ session_id: session.session_id, text: 'Continue reading' })
+  assert.equal(api.sends.at(-1).params.native_options.sandboxPolicy.type, 'readOnly')
+  api.rows.get('new').status = 'working'
+  await assert.rejects(bridge.driver.modes({ session_id: session.session_id, permission_mode: 'bypassPermissions' }), e => e.code === 'busy')
+  assert.equal(changes.length, 0)
+  api.rows.get('new').status = 'done'
+  await bridge.driver.modes({ session_id: session.session_id, permission_mode: 'default' })
+  assert.equal(changes[0].settings.sandboxPolicy.type, 'workspaceWrite')
+})
+
+test('uncontrolled backends refuse read-only creation before any message or conversation is submitted', async t => {
+  const stateDir = await temporary(t), api = provider(), bridge = createSessionBridge({ id: 'http', name: 'HTTP', type: 'http' }, { stateDir, provider: api })
+  t.after(() => bridge.stop())
+  await assert.rejects(bridge.driver.start({ prompt: 'Read status', readonly: true }), e => e.code === 'readonly_unsupported')
+  assert.equal(api.creates, 0); assert.equal(api.sends.length, 0)
+})
+test('unreadable permission metadata cannot silently turn a read-only session into a writable start', async t => {
+  const stateDir = await temporary(t), api = provider(); api.modes = async () => {}
+  await writeFile(join(stateDir, 'native-permissions.json'), '{invalid')
+  const bridge = createSessionBridge({ id: 'native', name: 'Native', type: 'app-server' }, { stateDir, provider: api })
+  t.after(() => bridge.stop())
+  await assert.rejects(bridge.driver.start({ prompt: 'Read status', permission_mode: 'plan' }), e => e.code === 'readonly_unsupported')
+  assert.equal(api.creates, 0); assert.equal(api.sends.length, 0)
 })

@@ -443,13 +443,18 @@ func (s *Service) validateModel(ctx context.Context, p ModelPurpose, b ModelBind
 				if err := s.call(ctx, machine, assistantwire.DeviceLaunchersModelCheck, s.launcherParams(ctx, machine, strings.TrimPrefix(b.Provider, "launcher."), params), &result); err != nil {
 					return i18n.Err("assistant-models.err_check_model", i18n.Args{"error": i18n.Localize(err, s.requestCtxLang(ctx))})
 				}
-				if p.CategoryID == "agent.new" && result.Agent != "claude" && result.Agent != "codex" && result.Agent != "agy" && result.Agent != "omp" {
+				controlledRuntime := provider.PermissionModes != 0 && provider.Source != "" && !machineSource(provider.Source) && provider.Source != "builtin" && compat.Source(provider.Source) != "persona" && provider.Source != proto.ExternalLauncherSource && result.Agent == provider.Agent
+				if p.CategoryID == "agent.new" && result.Agent != "claude" && result.Agent != "codex" && result.Agent != "agy" && result.Agent != "omp" && !controlledRuntime {
 					return i18n.Err("assistant-models.err_agent_launcher")
 				}
 				if p.ID == purposeMeetingRoom && result.Agent != "" && result.Agent != "claude" {
 					return errMeetingRoomClaudeOnly // the machine runs another agent under this launcher's name
 				}
-				if b.PermissionMode != "" && result.Agent != "" && !permissionModeSupported(result.Agent, 0, b.PermissionMode) {
+				var listedModes proto.PermissionModeSet
+				if provider != nil {
+					listedModes = provider.PermissionModes
+				}
+				if b.PermissionMode != "" && result.Agent != "" && !permissionModeSupported(result.Agent, listedModes, b.PermissionMode) {
 					return i18n.Err("assistant-models.err_permission_mode_unsupported")
 				}
 			}

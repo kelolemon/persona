@@ -213,6 +213,17 @@ default model and its reasoning level. Model discovery uses a passive client and
 Selecting a model for a new conversation and changing models on an idle conversation both reach the native backend;
 a running conversation refuses a model change instead of silently ignoring it.
 
+The ordinary app-server Agent launcher also publishes its supported permission modes and can be selected as the
+default executor in Settings → Model Settings → Agents. A plan-mode start applies the native read-only sandbox before
+its first prompt. Native start and resume responses must acknowledge read-only execution; an external writer that
+cannot acquire those controls is refused. The companion keeps private per-session permission metadata and reapplies
+it after restart, without storing prompts or credentials. Corrupt metadata blocks execution instead of losing a
+read-only choice. Permission and model changes wait until the conversation is idle.
+
+Conversation defaults and task execution defaults are independent. Changing the Main conversation or Background
+supervisor does not change Agents. A model profile's task tiers also keep the launchers captured when those tiers were
+created; edit the active profile's tiers as well when they should use a different default executor.
+
 Set the main conversation's provider under Settings → Models → Main conversation to the Assistant launcher. Choosing
 a model in a new conversation's picker does not change the main conversation's binding. A main conversation still
 bound to a signed-out CLI can keep the web onboarding gate active even when another Assistant launcher is available.

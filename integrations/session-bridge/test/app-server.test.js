@@ -101,6 +101,20 @@ test('a newly created thread receives its first turn before any history read', a
   assert.equal(peer.calls.some(c => c.method === 'thread/read'), false)
   assert.equal(peer.calls.filter(c => c.method === 'turn/start').length, 1); api.stop()
 })
+test('a native read-only start must acknowledge its sandbox before a prompt can run', async () => {
+  const { api, peer } = setup(m => m === 'thread/start' ? { thread, sandbox: { type: 'workspaceWrite' } } : {})
+  await assert.rejects(api.create({ native_options: { sandbox: 'read-only' } }), e => e.code === 'readonly_unsupported')
+  assert.equal(peer.calls.some(c => c.method === 'turn/start'), false)
+  api.stop()
+})
+test('read-only continuation never falls back to an unconstrained external input queue', async () => {
+  const peer = fake(m => m === 'thread/read' ? { thread: { ...thread, turns: [{ id: 'external-turn', status: 'inProgress', items: [] }] } } : {})
+  let queued = false
+  const api = appServer({ id: 'provider', args: [], paged_history: false, external_queue: { command: 'native-input', args: [] } }, {}, { connect: async () => peer, queue: async () => { queued = true } })
+  await assert.rejects(api.send('original', { text: 'Read status', native_options: { sandboxPolicy: { type: 'readOnly', networkAccess: false } } }), e => e.code === 'readonly_unsupported')
+  assert.equal(queued, false)
+  api.stop()
+})
 test('paginated history requests full items from every turn page', async () => {
   const peer = fake((m, p) => {
     if (m === 'thread/read') return { thread }

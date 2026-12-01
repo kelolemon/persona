@@ -150,10 +150,16 @@ export function appServer(profile, hooks = {}, options = {}) {
       const peer = await connect()
       const snapshot = fresh.has(id) ? undefined : await read(id)
       if (profile.external_queue && !loaded.has(id) && (turns.has(id) || await hasExternalOwner(id))) {
+        if (params.native_options?.sandboxPolicy?.type === 'readOnly') throw new RpcError('an external writer cannot acquire read-only sandbox controls', 'readonly_unsupported')
         const result = await queueExternal(id, params, snapshot?.meta.cwd)
         hooks.changed?.(id); return result
       }
-      if (!loaded.has(id)) { await peer.call('thread/resume', { threadId: id }); loaded.add(id) }
+      if (!loaded.has(id)) {
+        const readonly = params.native_options?.sandboxPolicy?.type === 'readOnly'
+        const resumed = await peer.call('thread/resume', { threadId: id, ...(readonly ? { sandbox: 'read-only', approvalPolicy: params.native_options.approvalPolicy } : {}) })
+        if (readonly && resumed.sandbox?.type !== 'readOnly') throw new RpcError('native backend did not confirm read-only execution', 'readonly_unsupported')
+        loaded.add(id)
+      }
       const turnId = turns.get(id)
       const blocks = input(params)
       if (turnId) {
@@ -169,6 +175,8 @@ export function appServer(profile, hooks = {}, options = {}) {
     async create(params) {
       const peer = await connect()
       const result = await peer.call('thread/start', { ...(profile.start ?? {}), ...(params.native_options ?? {}), ...(params.cwd ? { cwd: params.cwd } : {}), ...(params.model ? { model: params.model } : {}) })
+      if ((params.native_options?.sandbox ?? profile.start?.sandbox) === 'read-only' && result.sandbox?.type !== 'readOnly')
+        throw new RpcError('native backend did not confirm read-only execution', 'readonly_unsupported')
       loaded.add(result.thread.id)
       fresh.add(result.thread.id)
       return row(result.thread)

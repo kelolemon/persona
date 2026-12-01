@@ -7,17 +7,10 @@ import { fingerprint } from './map.js'
 import { Ledger } from './ledger.js'
 import { createAssistantMcp } from './mcp.js'
 import { sameModel, nativeModel } from './models.js'
+import { permissionPolicy as assistantPolicy } from './permissions.js'
+export { permissionPolicy as assistantPolicy } from './permissions.js'
 
-const MODES = new Set(['default', 'acceptEdits', 'auto', 'plan', 'bypassPermissions'])
 const CLEARED_SUPERVISION = (await readFile(new URL('../prompts/supervision-cleared.txt', import.meta.url), 'utf8')).trim()
-export function assistantPolicy(mode = 'default', memoryDir = '') {
-  if (!MODES.has(mode)) throw new RpcError('unsupported assistant permission mode', 'invalid_input')
-  const approvalPolicy = mode === 'bypassPermissions' ? 'never' : mode === 'auto' ? 'on-request' : 'untrusted'
-  const sandboxPolicy = mode === 'plan' ? { type: 'readOnly', networkAccess: false }
-    : mode === 'bypassPermissions' ? { type: 'dangerFullAccess' }
-    : { type: 'workspaceWrite', networkAccess: mode !== 'auto', writableRoots: memoryDir ? [memoryDir] : [] }
-  return { approvalPolicy, sandboxPolicy }
-}
 const MEMORY_TOOLS = [
   { type: 'function', name: 'memory_read', description: 'Read a relative note from the shared Persona memory directory.', inputSchema: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'], additionalProperties: false } },
   { type: 'function', name: 'memory_write', description: 'Write a relative note in shared Persona memory. Unavailable in plan mode.', inputSchema: { type: 'object', properties: { path: { type: 'string' }, content: { type: 'string' } }, required: ['path', 'content'], additionalProperties: false } },

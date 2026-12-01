@@ -13,11 +13,12 @@ const stateDir = join(node.home, 'bridge-state'), rows = new Map(), records = ne
 const provider = {
   async list() { return [...rows.values()] },
   async read(id) { return { meta: rows.get(id), items: rows.get(id).items } },
-  async create() { const row = { id: 'native/chat:with punctuation', status: 'done', items: [] }; rows.set(row.id, row); return row },
-  async send(id, p) { rows.get(id).items.push({ id: randomUUID(), seq: rows.get(id).items.length + 1, role: 'user', kind: 'text', text: p.text }) },
+  async create(p) { assert.equal(p.native_options.sandbox, 'read-only'); const row = { id: 'native/chat:with punctuation', status: 'done', items: [] }; rows.set(row.id, row); return row },
+  async send(id, p) { assert.equal(p.native_options.sandboxPolicy.type, 'readOnly'); rows.get(id).items.push({ id: randomUUID(), seq: rows.get(id).items.length + 1, role: 'user', kind: 'text', text: p.text }) },
+  async modes() {},
   stop() {},
 }
-const ordinary = createSessionBridge({ id: 'ordinary', name: 'Synthetic native service', type: 'http' }, { stateDir, provider, runtimeOptions: { socketPath: node.runtimeSocket } })
+const ordinary = createSessionBridge({ id: 'ordinary', name: 'Synthetic native service', type: 'app-server' }, { stateDir, provider, runtimeOptions: { socketPath: node.runtimeSocket } })
 let suppliedContext = '', suppliedPolicy = ''
 const assistants = createAssistantBridge({ id: 'native-client', name: 'Synthetic app server', type: 'app-server', assistant: { supervision: true }, command: 'unused', args: [] }, {
   stateDir, runtimeOptions: { socketPath: node.runtimeSocket },
@@ -52,7 +53,7 @@ try {
   await until('both launchers registered', async () => (await node.call('launchers.list')).launchers?.some(l => l.name === 'session-bridge-native-client-assistant' && l.assistant), 20_000)
   const catalog = await node.call('launchers.models', { name: 'session-bridge-native-client-assistant', purpose: 'assistant' })
   assert.equal(catalog.models[0].id, 'native-picked')
-  const created = await node.call('session.start', { launcher: 'session-bridge-ordinary', cwd: '/work', prompt: 'Original user text' })
+  const created = await node.call('session.start', { launcher: 'session-bridge-ordinary', cwd: '/work', prompt: 'Original user text', permission_mode: 'plan' })
   const id = created.session.session_id
   assert.ok((await node.call('sessions.list')).sessions.some(s => s.session_id === id))
   assert.equal((await node.call('session.items', { session_id: id, limit: 10 })).items[0].text, 'Original user text')

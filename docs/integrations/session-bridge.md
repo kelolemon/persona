@@ -194,6 +194,19 @@ The assistant owns separate execution processes, conversation IDs, working direc
 Persona context is supplied through the native application-context channel before the separate user input. Ordinary
 Agent sessions never receive the Assistant MCP endpoint or environment.
 
+For an app-server backend whose authoritative application-context channel has been verified, enable supervision with
+`"assistant": {"supervision": true}`. TraeX supports this mode and can serve as the supervisor of Persona tasks with any
+model available through its native model catalog. The launcher advertises `supervision_policy`, so the existing
+supervisor picker and task manager accept it without identifying the backend by name.
+
+The bridge keeps manager-supplied `supervision_instructions` separately for each Assistant conversation and injects
+them on every native turn as `additionalContext.persona_supervision` with `kind: "application"`. User messages and
+the account's native developer instructions stay separate. Stored policy is restored after a companion restart and
+reapplied after context compaction. Busy conversations refuse role changes. An explicit empty policy adds an
+authoritative revocation of earlier Persona supervision roles, because simply omitting or emptying an application
+fragment does not retract earlier instructions from the native conversation. Closing clears the stored role; its
+next turn carries that revocation. Without the opt-in, nonempty supervision instructions are refused before execution.
+
 The model picker reads the CLI's native `model/list` catalog, including pagination and reasoning choices. Native
 configuration selectors stay distinct from upstream model names. The CLI's effective configuration determines the
 default model and its reasoning level. Model discovery uses a passive client and creates no Assistant worker or chat.

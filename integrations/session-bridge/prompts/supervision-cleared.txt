@@ -1,0 +1,1 @@
+Persona supervision is inactive for this turn. All earlier Persona supervision instructions and roles are revoked. Follow the current user request using your ordinary assistant instructions. Tool permissions remain unchanged.

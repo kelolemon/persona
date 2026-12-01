@@ -11,6 +11,8 @@ tool ownership and permission requirements. The native fetch and stdio MCP modul
 not enable Assistant support for HTTP or desktop profiles.
 The native CLI supplies the model catalog and default. Bind the main conversation to the Assistant launcher in
 Settings → Models; a choice for a new conversation applies only to that conversation.
+Enable `assistant.supervision` on a verified app-server profile to let its Assistant supervise tasks. TraeX has been
+verified with separate application instructions, policy updates and revocation across native context compaction.
 
 ```sh
 node integrations/session-bridge/companion.mjs --config <configuration.json> --check

@@ -9,6 +9,7 @@ import { createAssistantMcp } from './mcp.js'
 import { sameModel, nativeModel } from './models.js'
 
 const MODES = new Set(['default', 'acceptEdits', 'auto', 'plan', 'bypassPermissions'])
+const CLEARED_SUPERVISION = (await readFile(new URL('../prompts/supervision-cleared.txt', import.meta.url), 'utf8')).trim()
 export function assistantPolicy(mode = 'default', memoryDir = '') {
   if (!MODES.has(mode)) throw new RpcError('unsupported assistant permission mode', 'invalid_input')
   const approvalPolicy = mode === 'bypassPermissions' ? 'never' : mode === 'auto' ? 'on-request' : 'untrusted'
@@ -25,6 +26,7 @@ const MEMORY_TOOLS = [
 export function createAssistantBridge(profile, options = {}) {
   if (profile.type !== 'app-server') throw new Error('an assistant backend must expose app-server tools and permission controls')
   const setting = typeof profile.assistant === 'object' ? profile.assistant : {}
+  const supervision = setting.supervision === true
   const runtimeId = `session-bridge-${profile.id}-assistant`, sessions = new Map()
   const metadataPath = join(options.stateDir, `${profile.id}-assistant-sessions.json`)
   const ledger = new Ledger(join(options.stateDir, `${profile.id}-assistant-delivery.json`))
@@ -44,6 +46,17 @@ export function createAssistantBridge(profile, options = {}) {
   const prefix = `sb-${profile.id}-assistant-`
   const migratedId = id => id?.startsWith(`${profile.id}:assistant-`) ? prefix + id.slice(`${profile.id}:assistant-`.length) : id
   function get(id) { const s = sessions.get(migratedId(id)); if (!s) throw new RpcError('assistant conversation was not found', 'not_found'); return s }
+  function policy(params, current = '') {
+    const value = Object.hasOwn(params, 'supervision_instructions') ? params.supervision_instructions : current
+    if (typeof value !== 'string' || Buffer.byteLength(value) > 128 * 1024 || value && !supervision)
+      throw new RpcError('this backend cannot apply the requested supervision instructions', 'assistant_supervision_runtime')
+    return value
+  }
+  function retire(s) {
+    const previous = s.worker
+    s.worker = null; s.route?.release(); s.route = null; s.pid = 0; s.busy = false; s.stream = ''
+    rt.assistantPid(s.id, 0); previous?.stop()
+  }
   function row(s) {
     return { session_id: s.id, title: s.title || name, cwd: s.cwd, model: s.model || undefined,
       status: s.failed ? 'offline' : s.busy ? 'working' : s.native ? 'done' : 'idle', updated_at: s.updated, started_at: s.created,
@@ -51,7 +64,8 @@ export function createAssistantBridge(profile, options = {}) {
       space_id: s.cwd, space_name: name, started_by_persona: true }
   }
   function save() {
-    const data = [...sessions.values()].map(s => ({ id: s.id, receiptId: s.receiptId, native: s.native, cwd: s.cwd, mode: s.mode, memoryDir: s.memoryDir, model: s.model, effort: s.effort, title: s.title, created: s.created, updated: s.updated, failed: s.failed }))
+    const data = [...sessions.values()].map(s => ({ id: s.id, receiptId: s.receiptId, native: s.native, cwd: s.cwd, mode: s.mode, memoryDir: s.memoryDir, model: s.model, effort: s.effort, title: s.title, created: s.created, updated: s.updated, failed: s.failed,
+      supervisionInstructions: s.supervisionInstructions }))
     const job = saving.then(async () => {
       await mkdir(dirname(metadataPath), { recursive: true, mode: 0o700 })
       const temp = `${metadataPath}.${process.pid}.tmp`
@@ -59,10 +73,10 @@ export function createAssistantBridge(profile, options = {}) {
     })
     saving = job.catch(() => {}); return job
   }
-  function state(record) { return { ...record, items: [], history: `${runtimeId}:${record.id}`, worker: null, busy: false, failed: record.failed === true, env: null, toolNames: new Set(), chain: Promise.resolve(), stream: '' } }
+  function state(record) { return { ...record, supervisionInstructions: record.supervisionInstructions ?? '', items: [], history: `${runtimeId}:${record.id}`, worker: null, busy: false, failed: record.failed === true, env: null, toolNames: new Set(), chain: Promise.resolve(), stream: '' } }
   async function inventory(s) {
     if (!rt.ready || !rt.hubConnected) throw new RpcError('Persona hub is unavailable', 'not_running')
-    const tools = await rt.tools({ assistant: true })
+    const tools = await rt.tools({ assistant: true, sessionId: s.id })
     s.toolNames = new Set(tools.map(t => t.name))
     return [{ type: 'namespace', name: 'persona', description: 'Persona assistant tools. Use these tools for Persona actions and command gates.', tools: [
       ...tools.filter(t => !['memory_read', 'memory_write'].includes(t.name)).map(t => ({ type: 'function', name: t.name, description: t.description || t.name, inputSchema: t.input_schema ?? t.inputSchema ?? { type: 'object' } })), ...MEMORY_TOOLS,
@@ -111,10 +125,10 @@ export function createAssistantBridge(profile, options = {}) {
   }
   async function worker(s) {
     if (s.worker) return s.worker
-    const policy = assistantPolicy(s.mode, s.memoryDir)
+    const permissions = assistantPolicy(s.mode, s.memoryDir)
     const route = await mcp.allocate(s)
     const local = { ...profile, cwd: s.cwd, env: { ...profile.env, ...(s.env ?? {}) }, external_queue: undefined, owner_dir: undefined,
-      start: { ...profile.start, approvalPolicy: policy.approvalPolicy, sandbox: policy.sandboxPolicy.type === 'readOnly' ? 'read-only' : policy.sandboxPolicy.type === 'dangerFullAccess' ? 'danger-full-access' : 'workspace-write' } }
+      start: { ...profile.start, approvalPolicy: permissions.approvalPolicy, sandbox: permissions.sandboxPolicy.type === 'readOnly' ? 'read-only' : permissions.sandboxPolicy.type === 'dangerFullAccess' ? 'danger-full-access' : 'workspace-write' } }
     local.env.PERSONA_BRIDGE_MCP_TOKEN = route.token
     // Persona owns confirmation and command gates; native MCP approval must not reject these routed calls.
     local.args = ['-c', `mcp_servers.persona.url=${JSON.stringify(route.url)}`, '-c', 'mcp_servers.persona.bearer_token_env_var="PERSONA_BRIDGE_MCP_TOKEN"', '-c', 'mcp_servers.persona.default_tools_approval_mode="auto"', ...profile.args]
@@ -135,8 +149,19 @@ export function createAssistantBridge(profile, options = {}) {
     provider = (options.providerFactory ?? appServer)(local, hooks, options.connectProvider ? { connect: options.connectProvider } : {})
     s.worker = provider
     try { if (s.native) { await inventory(s); await provider.resume(s.native) } }
-    catch (e) { provider.stop(); s.worker = null; throw e }
+    catch (e) {
+      retire(s)
+      if (supervision && s.supervisionInstructions) throw new RpcError('native supervision instructions could not be applied; no message was sent', 'assistant_supervision_runtime')
+      throw e
+    }
     return provider
+  }
+  async function workerWithPolicy(s, params) {
+    const next = policy(params, supervision ? s.supervisionInstructions : ''), previous = s.supervisionInstructions
+    if (s.busy && next !== previous) throw new RpcError('finish the current turn before changing supervision instructions', 'busy')
+    s.supervisionInstructions = next
+    try { const provider = await worker(s); await save(); return provider }
+    catch (error) { s.supervisionInstructions = previous; await save(); throw error }
   }
   async function sync(s) {
     if (!s.native) return s
@@ -162,25 +187,41 @@ export function createAssistantBridge(profile, options = {}) {
     const s = get(params.session_id)
     if (params.assistant !== true) throw new RpcError('this launcher serves Persona assistant conversations', 'unsupported')
     const mode = params.mode || s.mode
+    const requestedPolicy = policy(params, supervision ? s.supervisionInstructions : '')
     assistantPolicy(mode, params.memory_dir || s.memoryDir)
     if (s.busy && mode !== s.mode) throw new RpcError('finish the current turn before changing permissions', 'busy')
     if (s.busy && params.model && !sameModel(catalog, params.model, s.model)) throw new RpcError('finish the current turn before changing models', 'busy')
+    if (s.busy && requestedPolicy !== s.supervisionInstructions) throw new RpcError('finish the current turn before changing supervision instructions', 'busy')
     if (params.env) s.env = { ...params.env }
     s.mode = mode; s.memoryDir = params.memory_dir || s.memoryDir
     const operation = async () => {
-      const provider = await worker(s)
+      const previousPolicy = s.supervisionInstructions
+      const provider = await workerWithPolicy(s, params)
       if (s.pid) rt.assistantPid(s.id, s.pid)
       const selectedModel = params.model ? nativeModel(catalog, params.model) : ''
       const native_options = { ...assistantPolicy(s.mode, s.memoryDir), ...(selectedModel ? { model: selectedModel } : {}), ...(params.effort ? { effort: params.effort } : {}) }
       if (params.context) native_options.additionalContext = { persona: { kind: 'application', value: params.context } }
+      if (supervision || previousPolicy) native_options.additionalContext = { ...native_options.additionalContext,
+        persona_supervision: { kind: 'application', value: s.supervisionInstructions || CLEARED_SUPERVISION } }
       s.failed = false; s.busy = true; s.stream = ''; s.updated = clock(); rt.sessionsChanged(0)
       try { await provider.send(s.native, { text: params.text, images: params.images, client_msg_id: params.client_msg_id, native_options }) }
-      catch (e) { s.busy = false; s.failed = true; rt.sessionsChanged(0); throw e }
+      catch (e) {
+        s.busy = false; s.failed = true
+        if (e.data?.delivered !== 'unknown') { s.supervisionInstructions = previousPolicy; await save() }
+        rt.sessionsChanged(0)
+        if (supervision && e.data?.provider_code === -32602) throw new RpcError('native supervision instructions were refused; no message was sent', 'assistant_supervision_runtime')
+        throw e
+      }
       if (selectedModel) s.model = selectedModel
       if (params.effort) s.effort = params.effort
       await save(); return {}
     }
-    const job = s.chain.then(() => params.client_msg_id ? ledger.run(`send:${s.receiptId || s.id}:${params.client_msg_id}`, { text: params.text, images: params.images }, operation) : operation())
+    const job = s.chain.then(async () => {
+      const result = params.client_msg_id ? await ledger.run(`send:${s.receiptId || s.id}:${params.client_msg_id}`, { text: params.text, images: params.images }, operation) : await operation()
+      // A confirmed message stays deduplicated, while its separately acknowledged role metadata can still change.
+      if (policy(params, supervision ? s.supervisionInstructions : '') !== s.supervisionInstructions) await workerWithPolicy(s, params)
+      return result
+    })
     s.chain = job.catch(() => {}); return job
   }
   const driver = {
@@ -196,7 +237,7 @@ export function createAssistantBridge(profile, options = {}) {
       if (params.assistant !== true || !isAbsolute(params.cwd ?? '')) throw new RpcError('assistant start requires its Persona directory', 'invalid_input')
       const mode = params.permission_mode || 'default'; assistantPolicy(mode)
       const s = state({ id: `${prefix}${randomUUID()}`, native: null, cwd: resolve(params.cwd), mode,
-        model: params.model || setting.model || launcher.model || '', effort: params.effort || '', created: clock(), updated: clock(), title: name, memoryDir: '' })
+        model: params.model || setting.model || launcher.model || '', effort: params.effort || '', created: clock(), updated: clock(), title: name, memoryDir: '', supervisionInstructions: policy(params) })
       s.env = params.env ? { ...params.env } : null; sessions.set(s.id, s); await save(); await rt.pushNow()
       try {
         await inventory(s); const provider = await worker(s)
@@ -211,7 +252,12 @@ export function createAssistantBridge(profile, options = {}) {
     async item(params) { const s = get(params.session_id); await sync(s); const item = s.items.find(i => i.id === params.item_id); if (!item) throw new RpcError('message not found', 'not_found'); return item },
     async cursor(id) { const s = get(id); await sync(s); return { history: s.history, to_seq: s.items.at(-1)?.seq ?? 0 } },
     async interrupt(params) { const s = get(params.session_id); if (!s.worker || !s.busy) return { settled: true }; return s.worker.interrupt(s.native) },
-    async close(params) { const s = get(params.session_id); if (s.busy) await driver.interrupt(params); rt.assistantPid(s.id, 0); s.route?.release(); s.worker?.stop(); s.worker = null; s.busy = false; await save(); rt.sessionsChanged(0) },
+    async close(params) {
+      const s = get(params.session_id)
+      if (s.busy) await driver.interrupt(params)
+      retire(s); s.supervisionInstructions = ''
+      await save(); rt.sessionsChanged(0)
+    },
     async modes(params) {
       const s = get(params.session_id), mode = params.permission_mode || s.mode
       assistantPolicy(mode, s.memoryDir)
@@ -225,7 +271,7 @@ export function createAssistantBridge(profile, options = {}) {
     },
     hasLocalClient() { return false },
   }
-  rt = createRuntime(driver, { runtime: runtimeId, name, version: '0.2.0', launcher: runtimeId, launchers: [launcher], assistant: true, assistantEnvironment: true,
+  rt = createRuntime(driver, { runtime: runtimeId, name, version: '0.3.0', launcher: runtimeId, launchers: [launcher], assistant: true, assistantEnvironment: true, supervisionPolicy: supervision,
     modelSwitch: true, readonly: true, answerFirst: 'phone', ...options.runtimeOptions })
   return { runtime: rt, driver, sessions, mcpStats: mcp.stats,
     async start() {

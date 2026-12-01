@@ -10,6 +10,15 @@ TraeX has a dedicated app-server Assistant runtime, native model discovery, sepa
 memory and Persona tool routing. Aime and DoubaoWork remain available as Agent conversation providers. Their complete
 native Assistant adapters are unfinished; no Assistant capability is enabled for them.
 
+TraeX task supervision is available with `assistant.supervision: true`. On 2026-12-01, native tests verified distinct
+application-context instructions taking effect, changing after a native context compaction, and being revoked without
+altering user input. Empty application fragments alone retained earlier instructions, so demotion sends an explicit
+revocation on the same authoritative channel. The runtime keeps the raw manager policy per session, restores it before
+the next turn after restart, rejects busy role changes and advertises `supervision_policy` only with this opt-in.
+A live Persona task also verified the full path: a TraeX Assistant planned a single task, the original TraeX Agent
+returned its requested marker, and the same Assistant called `task_review` to accept the result. The worker and
+supervisor both used the original account and native model.
+
 `lib/native-fetch.js` keeps requests inside the existing desktop renderer so the application owns authentication,
 cookies and request signing. It verifies the original account and configured service origin before sending. Response
 bodies stream through a temporary debugger binding. Cancellation, disconnection and renderer reload stop pending

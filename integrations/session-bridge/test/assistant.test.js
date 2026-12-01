@@ -5,30 +5,32 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { createAssistantBridge, assistantPolicy } from '../lib/assistant.js'
 import { startFakeNode, until } from '../../runtime-sdk/testing/fake-node.js'
+import { RpcError } from '../../runtime-sdk/index.js'
 
 const PROFILE = { id: 'local', name: 'Local CLI', type: 'app-server', assistant: true, command: 'local-cli', args: ['app-server'], env: { SHARED_CONFIG: 'base' } }
-async function fixture(t) {
+async function fixture(t, { supervision = false } = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'assistant-bridge-')); t.after(() => rm(directory, { recursive: true, force: true }))
   const node = await startFakeNode(t, { tools: [{ name: 'read_status', description: 'Read status', input_schema: { type: 'object', properties: { value: { type: 'string' } } } }] })
   node.callTool = async p => ({ content: [{ type: 'text', text: `status:${p.args.value}` }], is_error: false })
-  const records = new Map(), workers = []
+  const records = new Map(), workers = [], control = { baseline: 'Existing native instructions.', failResume: false, failSend: false }
   const factory = (profile, hooks) => {
     const worker = { profile, hooks, calls: [],
       async create(p) { this.calls.push({ method: 'create', params: p }); hooks.process(1000 + workers.length); const id = `native-${workers.length}`; records.set(id, { id, title: 'Assistant', updated_at: new Date().toISOString(), items: [] }); return records.get(id) },
-      async resume(id) { this.calls.push({ method: 'resume', id }); hooks.process(1000 + workers.length) },
+      async resume(id, params) { this.calls.push({ method: 'resume', id, params }); if (control.failResume) throw new Error('instruction application failed'); hooks.process(1000 + workers.length) },
       async read(id) { const r = records.get(id); return { meta: r, items: r.items } },
-      async send(id, p) { this.calls.push({ method: 'send', id, params: p }); records.get(id).items.push({ id: `message-${this.calls.length}`, seq: records.get(id).items.length + 1, role: 'user', kind: 'text', text: p.text }) },
+      async send(id, p) { this.calls.push({ method: 'send', id, params: p }); if (control.failSend) throw new RpcError('native policy was refused', 'assistant_supervision_runtime'); records.get(id).items.push({ id: `message-${this.calls.length}`, seq: records.get(id).items.length + 1, role: 'user', kind: 'text', text: p.text }) },
       async modes(id, p) { this.calls.push({ method: 'modes', id, params: p }) },
       async interrupt() { return { settled: true } }, stop() { hooks.process(0) },
     }
     workers.push(worker); return worker
   }
-  const bridge = createAssistantBridge(PROFILE, { stateDir: directory, providerFactory: factory,
+  const profile = { ...PROFILE, assistant: supervision ? { supervision: true } : PROFILE.assistant, ...(supervision ? { start: { developerInstructions: control.baseline } } : {}) }
+  const bridge = createAssistantBridge(profile, { stateDir: directory, providerFactory: factory,
     readerFactory: () => ({ read: async id => ({ meta: records.get(id), items: records.get(id).items }),
       models: async () => [{ id: 'native-default', name: 'Native Default', default: true, resolved: 'upstream-default', aliases: ['upstream-default'] }, { id: 'native-second', name: 'Native Second', resolved: 'upstream-second' }], stop() {} }),
     runtimeOptions: { socketPath: node.path, refreshMs: 0 } })
   t.after(() => bridge.stop()); await bridge.start(); await node.ready
-  return { directory, node, bridge, records, workers, factory }
+  return { directory, node, bridge, records, workers, factory, control, profile }
 }
 test('assistant registration advertises only the dedicated launcher and environment contract', async t => {
   const { node } = await fixture(t)
@@ -157,4 +159,84 @@ test('permission policies retain the requested read-only and full-access boundar
   assert.deepEqual(assistantPolicy('auto', '/memory').sandboxPolicy.writableRoots, ['/memory'])
   assert.equal(assistantPolicy('bypassPermissions').sandboxPolicy.type, 'dangerFullAccess')
   assert.throws(() => assistantPolicy('unknown'), /unsupported/)
+})
+test('supervision is opt-in and native policy refusal leaves the user input undelivered', async t => {
+  const disabled = await fixture(t)
+  await assert.rejects(disabled.bridge.driver.start({ assistant: true, cwd: '/assistant', supervision_instructions: 'Review task evidence.' }), e => e.code === 'assistant_supervision_runtime')
+  assert.equal(disabled.workers.length, 0)
+  const enabled = await fixture(t, { supervision: true })
+  assert.equal(enabled.node.hello.caps.supervision_policy, true)
+  const { session } = await enabled.bridge.driver.start({ assistant: true, cwd: '/assistant', supervision_instructions: 'Review task evidence.' })
+  enabled.control.failSend = true
+  await assert.rejects(enabled.bridge.driver.send({ assistant: true, session_id: session.session_id, text: 'Must not execute' }), e => e.code === 'assistant_supervision_runtime')
+  assert.equal((await enabled.bridge.driver.items({ session_id: session.session_id, limit: 10 })).items.length, 0)
+})
+test('supervisor policy uses an authoritative native field, preserves account instructions and isolates conversations', async t => {
+  const { bridge, workers, control } = await fixture(t, { supervision: true })
+  const a = (await bridge.driver.start({ assistant: true, cwd: '/assistant', supervision_instructions: 'Review A.' })).session.session_id
+  const b = (await bridge.driver.start({ assistant: true, cwd: '/assistant', supervision_instructions: 'Review B.' })).session.session_id
+  await bridge.driver.send({ assistant: true, session_id: a, text: 'My request', context: 'Current context.' })
+  await bridge.driver.send({ assistant: true, session_id: b, text: 'Other request' })
+  assert.equal(workers[0].profile.start.developerInstructions, control.baseline)
+  assert.equal(workers[1].profile.start.developerInstructions, control.baseline)
+  assert.equal(PROFILE.start, undefined)
+  const sentA = workers[0].calls.at(-1).params, sentB = workers[1].calls.at(-1).params
+  assert.equal(sentA.text, 'My request')
+  assert.deepEqual(sentA.native_options.additionalContext.persona_supervision, { kind: 'application', value: 'Review A.' })
+  assert.equal(sentA.native_options.additionalContext.persona.value, 'Current context.')
+  assert.equal(sentB.native_options.additionalContext.persona_supervision.value, 'Review B.')
+  assert.equal((await bridge.driver.items({ session_id: a, limit: 10 })).items[0].text, 'My request')
+})
+test('busy policy changes fail; idle changes and explicit demotion apply without changing the native conversation', async t => {
+  const { bridge, workers } = await fixture(t, { supervision: true })
+  const { session } = await bridge.driver.start({ assistant: true, cwd: '/assistant', model: 'native-second', permission_mode: 'plan', supervision_instructions: 'Review A.' })
+  const s = bridge.sessions.get(session.session_id), native = s.native
+  await bridge.driver.send({ assistant: true, session_id: s.id, text: 'First', supervision_instructions: 'Review A.', memory_dir: '/memory' })
+  await assert.rejects(bridge.driver.send({ assistant: true, session_id: s.id, text: 'Second', supervision_instructions: 'Review B.' }), e => e.code === 'busy')
+  assert.equal(workers[0].calls.filter(c => c.method === 'send').length, 1)
+  workers[0].hooks.streamEnd(native)
+  await bridge.driver.send({ assistant: true, session_id: s.id, text: 'Second', supervision_instructions: 'Review B.' })
+  assert.equal(s.native, native)
+  assert.equal(workers[0].calls.at(-1).params.native_options.additionalContext.persona_supervision.value, 'Review B.')
+  assert.equal(workers[0].calls.at(-1).params.native_options.sandboxPolicy.type, 'readOnly')
+  assert.equal(s.model, 'upstream-second'); assert.equal(s.memoryDir, '/memory')
+  workers[0].hooks.streamEnd(native)
+  await bridge.driver.send({ assistant: true, session_id: s.id, text: 'Ordinary request', supervision_instructions: '' })
+  assert.match(workers[0].calls.at(-1).params.native_options.additionalContext.persona_supervision.value, /earlier Persona supervision instructions and roles are revoked/)
+  workers[0].hooks.streamEnd(native)
+  await bridge.driver.close({ session_id: s.id })
+  assert.equal(s.supervisionInstructions, ''); assert.equal(s.worker, null)
+  await bridge.driver.send({ assistant: true, session_id: s.id, text: 'After close' })
+  assert.match(workers[1].calls.at(-1).params.native_options.additionalContext.persona_supervision.value, /supervision is inactive/)
+})
+test('a native refusal rolls policy back; acknowledged retries update role metadata without repeating user input', async t => {
+  const { bridge, workers, control } = await fixture(t, { supervision: true })
+  const { session } = await bridge.driver.start({ assistant: true, cwd: '/assistant', supervision_instructions: 'Review A.' })
+  const s = bridge.sessions.get(session.session_id)
+  const message = { assistant: true, session_id: s.id, text: 'Once', client_msg_id: 'once', supervision_instructions: 'Review A.' }
+  await bridge.driver.send(message); workers[0].hooks.streamEnd(s.native)
+  control.failSend = true
+  await assert.rejects(bridge.driver.send({ ...message, client_msg_id: 'new', supervision_instructions: 'Review B.' }), e => e.code === 'assistant_supervision_runtime')
+  assert.equal(s.supervisionInstructions, 'Review A.')
+  control.failSend = false
+  await bridge.driver.send({ ...message, supervision_instructions: 'Review B.' })
+  assert.equal(s.supervisionInstructions, 'Review B.')
+  assert.equal((await bridge.driver.items({ session_id: s.id, limit: 10 })).items.length, 1)
+})
+test('a new companion restores persisted policy before the next native turn', async t => {
+  const f = await fixture(t, { supervision: true })
+  const { session } = await f.bridge.driver.start({ assistant: true, cwd: '/assistant', supervision_instructions: 'Review A.' })
+  await f.bridge.stop()
+  const restored = createAssistantBridge(f.profile, { stateDir: f.directory, providerFactory: f.factory,
+    readerFactory: () => ({ read: async id => ({ meta: f.records.get(id), items: f.records.get(id).items }), stop() {} }),
+    runtimeOptions: { socketPath: f.node.path, refreshMs: 0 } })
+  t.after(() => restored.stop()); await restored.start(); await until('restored runtime ready', () => restored.runtime.ready)
+  const s = restored.sessions.get(session.session_id)
+  assert.equal(s.supervisionInstructions, 'Review A.')
+  await restored.driver.send({ assistant: true, session_id: s.id, text: 'After restart or compaction' })
+  assert.equal(f.workers[1].calls.at(-1).params.native_options.additionalContext.persona_supervision.value, 'Review A.')
+  f.workers[1].hooks.streamEnd(s.native)
+  await restored.driver.send({ assistant: true, session_id: s.id, text: 'Ordinary assistant', supervision_instructions: '' })
+  const records = JSON.parse(await readFile(join(f.directory, 'local-assistant-sessions.json'), 'utf8'))
+  assert.equal(records[0].supervisionInstructions, '')
 })
